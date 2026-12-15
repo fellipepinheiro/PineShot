@@ -239,11 +239,25 @@ impl EditorApp {
             }
             ui.label(RichText::new("Editor").font(branding::heading_font(16.0)).color(MINT));
             ui.separator();
-            for (tool, icon, name) in TOOLS {
+            for (tool, _, name) in TOOLS {
                 let selected = self.tool == *tool;
-                let txt = RichText::new(format!("{icon} {name}")).color(if selected { Color32::WHITE } else { Color32::LIGHT_GRAY });
-                let btn = egui::Button::new(txt).selected(selected).fill(if selected { PINE } else { Color32::TRANSPARENT });
-                if ui.add(btn).clicked() {
+                let clicked = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let fill = if selected { PINE } else { Color32::TRANSPARENT };
+                        egui::Frame::default().fill(fill).rounding(6.0).inner_margin(egui::Margin::symmetric(0.0, 0.0)).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let a = crate::icons::button(ui, crate::icons::Icon::Tool(*tool), selected, true, name);
+                                let b = ui.add(egui::Label::new(RichText::new(*name).color(if selected { Color32::WHITE } else { Color32::LIGHT_GRAY })).sense(Sense::click()));
+                                ui.add_space(6.0);
+                                a.clicked() || b.clicked()
+                            })
+                            .inner
+                        })
+                        .inner
+                    })
+                    .inner;
+                if clicked {
                     self.tool = *tool;
                     self.text_input = None;
                 }
@@ -307,10 +321,10 @@ impl EditorApp {
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("↶ Desfazer")).on_hover_text("Ctrl+Z").clicked() {
+            if crate::icons::button(ui, crate::icons::Icon::Undo, false, !self.undo.is_empty(), "Desfazer (Ctrl+Z)").clicked() {
                 self.do_undo();
             }
-            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("↷ Refazer")).on_hover_text("Ctrl+Y").clicked() {
+            if crate::icons::button(ui, crate::icons::Icon::Redo, false, !self.redo.is_empty(), "Refazer (Ctrl+Y)").clicked() {
                 self.do_redo();
             }
             if ui.add_enabled(!self.anns.is_empty() || self.crop.is_some(), egui::Button::new("Limpar tudo")).clicked() {

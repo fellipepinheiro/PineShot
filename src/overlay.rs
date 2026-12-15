@@ -5,6 +5,7 @@ use crate::{
     branding::{self, GOLD, MINT, PINE, PINE_LIGHT},
     capture::{IRect, WindowInfo},
     editor::{self, Tool, PALETTE, TOOLS},
+    icons::{self, Icon},
     render::{self, Ann, Shape},
 };
 use eframe::egui::{
@@ -266,20 +267,16 @@ impl OverlayApp {
                     .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 4.0), blur: 12.0, spread: 0.0, color: Color32::from_black_alpha(140) })
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for (tool, icon, name) in TOOLS.iter().filter(|(t, _, _)| *t != Tool::Crop) {
-                                let selected = self.tool == *tool;
-                                let btn = egui::Button::new(RichText::new(*icon).size(16.0).color(if selected { Color32::WHITE } else { Color32::LIGHT_GRAY }))
-                                    .min_size(egui::vec2(30.0, 28.0))
-                                    .fill(if selected { PINE } else { Color32::TRANSPARENT });
-                                if ui.add(btn).on_hover_text(*name).clicked() {
+                            for (tool, _, name) in TOOLS.iter().filter(|(t, _, _)| *t != Tool::Crop) {
+                                if icons::button(ui, Icon::Tool(*tool), self.tool == *tool, true, name).clicked() {
                                     self.tool = *tool;
                                 }
                             }
                             ui.separator();
-                            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("↶")).on_hover_text("Desfazer (Ctrl+Z)").clicked() {
+                            if icons::button(ui, Icon::Undo, false, !self.undo.is_empty(), "Desfazer (Ctrl+Z)").clicked() {
                                 self.do_undo();
                             }
-                            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("↷")).on_hover_text("Refazer (Ctrl+Y)").clicked() {
+                            if icons::button(ui, Icon::Redo, false, !self.redo.is_empty(), "Refazer (Ctrl+Y)").clicked() {
                                 self.do_redo();
                             }
                             ui.separator();

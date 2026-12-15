@@ -9,6 +9,7 @@ mod config;
 mod app;
 mod editor;
 mod history;
+mod icons;
 mod logo;
 mod mainwindow;
 mod overlay;
