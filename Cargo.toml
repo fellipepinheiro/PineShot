@@ -1,0 +1,60 @@
+[package]
+name = "pineshot"
+version = "0.1.0"
+edition = "2021"
+authors = ["Pinheiro Soluções"]
+description = "PineShot — captura de tela, editor de anotações e upload. Um produto Pinheiro Soluções."
+license = "Proprietary"
+build = "build.rs"
+
+[[bin]]
+name = "PineShot"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+arboard = "3.4"
+tray-icon = "0.19"
+global-hotkey = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+dirs = "5"
+open = "5"
+rfd = "0.15"
+ureq = { version = "2.10", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+notify-rust = "4"
+winreg = "0.52"
+anyhow = "1"
+windows = { version = "0.58", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+]
+
+[build-dependencies]
+tiny-skia = "0.11"
+ico = "0.3"
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Dependências otimizadas mesmo em debug (processamento de imagem fica fluido)
+[profile.dev.package."*"]
+opt-level = 2
