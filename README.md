@@ -44,6 +44,24 @@ cargo build --release
 
 `cargo test` roda os testes do motor de modelos de upload.
 
+## Instalar nas máquinas
+
+O PineShot é instalado em `C:\Program Files\PineShot`, com atalho no menu Iniciar e entrada em "Aplicativos instalados" (para desinstalar). Configurações e histórico ficam em `%APPDATA%\PineShot`, por usuário.
+
+**Sem ferramentas extras.** Copie `installer\install.ps1` e o `PineShot.exe` para a mesma pasta e rode:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Opções: `-Exe caminho\PineShot.exe`, `-NoStartup` (não iniciar com o Windows), `-Uninstall`.
+
+**Instalador `.exe` (Inno Setup 6).** Gera `dist\PineShot-Setup-0.1.0.exe`, que também instala em `C:\Program Files\PineShot` e aceita instalação silenciosa (`/VERYSILENT`):
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\PineShot.iss
+```
+
 ## Estrutura
 
 ```
