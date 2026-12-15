@@ -1,4 +1,4 @@
-# Instala o PineShot em C:\Program Files\PineShot (pede elevação de administrador).
+﻿# Instala o PineShot em C:\Program Files\PineShot (pede elevação de administrador).
 # Uso:  powershell -ExecutionPolicy Bypass -File installer\install.ps1 [-Exe caminho\PineShot.exe] [-Uninstall] [-NoStartup]
 param(
     [string]$Exe,
