@@ -37,6 +37,14 @@ pub struct Stats {
 
 /// Seleciona a área, grava até o usuário parar e processa o arquivo.
 pub fn run_recording(core: &Rc<RefCell<Core>>, gif: bool, cursor: bool) {
+    #[cfg(target_os = "linux")]
+    if capture::is_wayland() {
+        let msg = "A gravação de tela ainda não está disponível no Wayland (Fedora padrão). \
+                   As capturas de imagem funcionam normalmente.";
+        core.borrow_mut().status = msg.into();
+        notify(msg);
+        return;
+    }
     let vs = capture::virtual_screen();
     let shot = match capture::capture_rect(vs, false) {
         Ok(s) => Arc::new(s),
@@ -188,6 +196,53 @@ fn encode_gif(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
     Ok(())
 }
 
+/// Linux: envia os quadros ao `ffmpeg` (H.264 com libx264 ou, no Fedora, libopenh264).
+#[cfg(not(windows))]
+fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command as Proc, Stdio};
+    let codecs = Proc::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map_err(|_| anyhow!("o ffmpeg não está instalado (Fedora: sudo dnf install ffmpeg-free)"))?;
+    let list = String::from_utf8_lossy(&codecs.stdout);
+    let codec = ["libx264", "libopenh264", "h264_vaapi"]
+        .into_iter()
+        .find(|c| list.contains(c))
+        .filter(|c| *c != "h264_vaapi")
+        .unwrap_or("mpeg4");
+    let mut child = Proc::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra"])
+        .args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"])
+        .args(["-c:v", codec, "-pix_fmt", "yuv420p", "-b:v", &format!("{}", ((w as u64 * h as u64 * fps as u64) / 8).clamp(1_000_000, 40_000_000))])
+        .args(["-movflags", "+faststart"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("iniciar o ffmpeg")?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("ffmpeg sem entrada"))?;
+    // Taxa fixa: repete/omite quadros conforme o tempo real de captura.
+    let step = 10_000_000 / fps as i64;
+    let mut written: i64 = 0;
+    'frames: for f in rx {
+        let target = f.t100 / step + 1;
+        while written < target {
+            if stdin.write_all(&f.bgra).is_err() {
+                break 'frames;
+            }
+            written += 1;
+        }
+    }
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        anyhow::bail!("ffmpeg falhou: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::Media::MediaFoundation::*;
@@ -258,7 +313,7 @@ fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -298,10 +353,22 @@ mod tests {
 
 /// Quatro janelas finas vermelhas em volta da área: sempre no topo, sem cliques
 /// e excluídas da captura (não aparecem na gravação).
+#[cfg(windows)]
 struct Border {
     hwnds: Vec<windows_sys::Win32::Foundation::HWND>,
 }
 
+/// Linux: sem moldura (o servidor gráfico não oferece janelas excluídas da captura).
+#[cfg(not(windows))]
+struct Border;
+#[cfg(not(windows))]
+impl Border {
+    fn show(_r: IRect) -> Self {
+        Border
+    }
+}
+
+#[cfg(windows)]
 impl Border {
     fn show(r: IRect) -> Self {
         use windows_sys::Win32::{
@@ -367,6 +434,7 @@ impl Border {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Border {
     fn drop(&mut self) {
         for h in self.hwnds.drain(..) {
@@ -418,6 +486,13 @@ fn control_bar(core: Rc<RefCell<Core>>, rect: IRect, gif: bool, stop: Arc<Atomic
 }
 
 impl BarApp {
+    #[cfg(not(windows))]
+    fn place(&mut self, _ctx: &egui::Context) {
+        let _ = self.rect;
+        self.placed = true;
+    }
+
+    #[cfg(windows)]
     fn place(&mut self, ctx: &egui::Context) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             FindWindowW, SetWindowDisplayAffinity, SetWindowPos, HWND_TOPMOST, SWP_NOSIZE, SWP_SHOWWINDOW,

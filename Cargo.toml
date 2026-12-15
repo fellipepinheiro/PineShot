@@ -17,22 +17,25 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 tiny-skia = "0.11"
 ab_glyph = "0.2"
 arboard = "3.4"
-tray-icon = "0.19"
 global-hotkey = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
 dirs = "5"
 open = "5"
+notify-rust = "4"
+anyhow = "1"
+
+# ── Windows ──
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.19"
 rfd = "0.15"
 ureq = { version = "2.10", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
-notify-rust = "4"
 winreg = "0.52"
-anyhow = "1"
 windows = { version = "0.58", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
 
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [
     "Win32_Foundation",
@@ -44,6 +47,13 @@ features = [
     "Win32_Security",
     "Win32_System_LibraryLoader",
 ]
+
+# ── Linux (sem bibliotecas C de desenvolvimento: tudo em Rust ou carregado em tempo de execução) ──
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+ureq = { version = "2.10", default-features = false, features = ["tls"] }
+x11rb = { version = "0.13", features = ["randr"] }
+zbus = "4"
 
 [build-dependencies]
 tiny-skia = "0.11"

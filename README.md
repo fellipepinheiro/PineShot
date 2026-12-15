@@ -46,9 +46,23 @@ cargo build --release
 
 ## Instalar nas máquinas
 
+O `PineShot.exe` é um executável nativo e autônomo: não precisa do Rust nem do Visual C++ Redistributable (o runtime C é embutido via `.cargo/config.toml`). Funciona no Windows 10 e 11 (64 bits).
+
 O PineShot é instalado em `C:\Program Files\PineShot`, com atalho no menu Iniciar e entrada em "Aplicativos instalados" (para desinstalar). Configurações e histórico ficam em `%APPDATA%\PineShot`, por usuário.
 
-**Sem ferramentas extras.** Copie `installer\install.ps1` e o `PineShot.exe` para a mesma pasta e rode:
+**MSI (recomendado para distribuir).** `dist\PineShot-0.1.0-x64.msi`: duplo clique, ou instalação silenciosa/em massa (GPO, Intune):
+
+```powershell
+msiexec /i PineShot-0.1.0-x64.msi /qn
+```
+
+Para gerar o MSI (usa o WiX 5; `cargo build --release` incluso):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build-msi.ps1
+```
+
+**Script PowerShell (sem ferramentas extras).** Copie `installer\install.ps1` e o `PineShot.exe` para a mesma pasta e rode:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -62,6 +76,39 @@ Opções: `-Exe caminho\PineShot.exe`, `-NoStartup` (não iniciar com o Windows)
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\PineShot.iss
 ```
 
+## Linux (Fedora e outras distribuições) — AppImage
+
+`dist/PineShot-0.1.0-x86_64.AppImage` roda em qualquer distribuição x86_64 com glibc 2.28 ou mais nova (Fedora 29+, Ubuntu 20.04+, Debian 10+), sem instalar dependências:
+
+```bash
+chmod +x PineShot-0.1.0-x86_64.AppImage
+./PineShot-0.1.0-x86_64.AppImage
+```
+
+Para integrá-lo ao menu de aplicativos, use o [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) (Flathub) ou copie para `~/Applications`.
+
+**Atalhos de teclado.** O Wayland não deixa aplicativos registrarem atalhos globais. Crie-os em *Configurações › Teclado › Atalhos de teclado › Atalhos personalizados*, apontando para o AppImage com um destes argumentos (uma instância já aberta recebe o pedido):
+
+| Argumento | Ação |
+|---|---|
+| `--region` | Capturar região (com anotação ao vivo) |
+| `--fullscreen` | Capturar tela inteira |
+| `--window` | Janela ativa (no Wayland, tela inteira) |
+| `--color` | Seletor de cor |
+| `--record-gif` / `--record-video` | Gravar (somente em sessões X11) |
+| `--open` / `--folder` | Abrir o PineShot / a pasta de capturas |
+
+**Diferenças em relação ao Windows:**
+- **Captura:** no Wayland (padrão do Fedora), passa pelo portal do sistema. Na primeira vez, o GNOME pede permissão. A seleção não "encaixa" em janelas, porque o Wayland não informa onde elas estão.
+- **Gravação de vídeo/GIF:** ainda não funciona no Wayland, só em sessões X11. O MP4 usa o `ffmpeg` instalado no sistema (`sudo dnf install ffmpeg-free`).
+- **Bandeja:** não há ícone de bandeja (o GNOME não exibe por padrão). Abrir o PineShot de novo traz a janela principal.
+
+**Compilar o AppImage** (em qualquer Linux ou WSL; sem `sudo` nem pacotes `-dev`: usa rustup + zig + cargo-zigbuild):
+
+```bash
+packaging/linux/build-appimage.sh
+```
+
 ## Estrutura
 
 ```
@@ -69,9 +116,13 @@ build.rs          gera o .ico a partir do logo e embute os recursos no .exe
 src/main.rs       loop principal (bandeja/atalhos) e fluxo de captura
 src/app.rs        estado central: configurações, histórico, bandeja, atalhos e uploads
 src/capture.rs    captura GDI, monitores e janelas (Win32)
+src/capture_linux.rs  captura no Linux: X11 (x11rb) e Wayland (portal XDG via D-Bus)
+src/instance.rs   instância única e comandos de linha (--region etc.) por plataforma
 src/overlay.rs    seleção de região e de cor em tela cheia
 src/editor.rs     editor de anotações (egui)
-src/record.rs     gravação MP4 (Media Foundation) / GIF, moldura e barra REC
+src/record.rs     gravação MP4 (Media Foundation no Windows, ffmpeg no Linux) / GIF, moldura e barra REC
+installer/        MSI (WiX), script PowerShell e Inno Setup
+packaging/linux/  AppImage (AppRun, .desktop, scripts de build)
 src/render.rs     rasterização final das anotações (tiny-skia + ab_glyph)
 src/upload.rs     uploaders .sxcu e Imgur
 src/history.rs    histórico (JSON)

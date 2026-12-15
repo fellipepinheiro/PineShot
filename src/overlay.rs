@@ -14,6 +14,7 @@ use eframe::egui::{
 };
 use image::RgbaImage;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_SHOWWINDOW},
@@ -75,21 +76,25 @@ pub fn run(
     annotate: bool,
 ) -> Outcome {
     let out = Rc::new(RefCell::new(Outcome::Cancel));
-    let scale = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false)
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(false)
+        .with_icon(branding::icon_data(64));
+    #[cfg(windows)]
+    let viewport = {
+        let scale = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        viewport
             .with_position([vs.x as f32 / scale, vs.y as f32 / scale])
             .with_inner_size([vs.w as f32 / scale, vs.h as f32 / scale])
-            .with_icon(branding::icon_data(64)),
-        centered: false,
-        ..Default::default()
     };
+    // Linux: tela cheia (no Wayland o app não pode posicionar janelas); a imagem é ajustada à janela.
+    #[cfg(not(windows))]
+    let viewport = viewport.with_fullscreen(true);
+    let options = eframe::NativeOptions { viewport, centered: false, ..Default::default() };
     let wins = windows.into_iter().map(|w| w.rect.offset(-vs.x, -vs.y)).collect();
     let mons = monitors.into_iter().map(|m| m.offset(-vs.x, -vs.y)).collect();
     let out2 = out.clone();
@@ -130,6 +135,7 @@ pub fn run(
     r
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -140,6 +146,10 @@ fn irect_f(r: IRect) -> Rect {
 
 impl OverlayApp {
     /// Garante que a janela cubra exatamente a área virtual (pixels físicos), inclusive com DPI misto.
+    #[cfg(not(windows))]
+    fn place_window(&mut self) {}
+
+    #[cfg(windows)]
     fn place_window(&mut self) {
         unsafe {
             let title = wide(TITLE);

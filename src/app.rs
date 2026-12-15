@@ -8,16 +8,26 @@ use crate::{
 };
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use image::RgbaImage;
+#[cfg(windows)]
+use std::collections::HashMap;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     path::PathBuf,
     str::FromStr,
     sync::mpsc::{channel, Receiver, Sender},
 };
+#[cfg(windows)]
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
     TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
+
+/// Atalhos globais próprios só no Windows. No Linux o Wayland não permite capturar teclas
+/// globalmente e, no X11, a thread Xlib do gerenciador derruba a conexão gráfica; lá os
+/// atalhos são criados no ambiente (GNOME/KDE) chamando `PineShot --region` etc.
+fn hotkeys_supported() -> bool {
+    cfg!(windows)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -64,7 +74,9 @@ pub struct Core {
     pub uploads_in_flight: usize,
     hotkeys: Option<GlobalHotKeyManager>,
     registered: Vec<(HotKey, Command)>,
+    #[cfg(windows)]
     _tray: Option<TrayIcon>,
+    #[cfg(windows)]
     menu_map: HashMap<MenuId, Command>,
     upload_tx: Sender<UploadDone>,
     upload_rx: Receiver<UploadDone>,
@@ -80,18 +92,22 @@ impl Core {
             status: String::new(),
             hotkey_status: Vec::new(),
             uploads_in_flight: 0,
-            hotkeys: GlobalHotKeyManager::new().ok(),
+            hotkeys: if hotkeys_supported() { GlobalHotKeyManager::new().ok() } else { None },
             registered: Vec::new(),
+            #[cfg(windows)]
             _tray: None,
+            #[cfg(windows)]
             menu_map: HashMap::new(),
             upload_tx,
             upload_rx,
         };
+        #[cfg(windows)]
         core.build_tray();
         core.apply_hotkeys();
         core
     }
 
+    #[cfg(windows)]
     fn build_tray(&mut self) {
         let menu = Menu::new();
         let mut add = |label: &str, cmd: Command| {
@@ -141,7 +157,12 @@ impl Core {
     pub fn apply_hotkeys(&mut self) {
         self.hotkey_status.clear();
         let Some(mgr) = &self.hotkeys else {
-            self.hotkey_status.push(("Atalhos".into(), Err("gerenciador de atalhos indisponível".into())));
+            let msg = if hotkeys_supported() {
+                "gerenciador de atalhos indisponível"
+            } else {
+                "no Linux, crie atalhos em Configurações › Teclado › Atalhos personalizados com o comando \"PineShot --region\" (ou --fullscreen, --window, --monitor, --color, --record-video, --record-gif)"
+            };
+            self.hotkey_status.push(("Atalhos".into(), Err(msg.into())));
             return;
         };
         for (hk, _) in self.registered.drain(..) {
@@ -178,14 +199,17 @@ impl Core {
 
     /// Coleta eventos da bandeja, dos atalhos e dos uploads em segundo plano.
     pub fn poll(&mut self) {
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if let Some(cmd) = self.menu_map.get(&ev.id).cloned() {
-                self.queue.push_back(cmd);
+        #[cfg(windows)]
+        {
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                if let Some(cmd) = self.menu_map.get(&ev.id).cloned() {
+                    self.queue.push_back(cmd);
+                }
             }
-        }
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::DoubleClick { .. } = ev {
-                self.queue.push_back(Command::OpenMain);
+            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                if let TrayIconEvent::DoubleClick { .. } = ev {
+                    self.queue.push_back(Command::OpenMain);
+                }
             }
         }
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {

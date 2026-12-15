@@ -4,12 +4,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod branding;
+#[cfg(windows)]
+mod capture;
+#[cfg(target_os = "linux")]
+#[path = "capture_linux.rs"]
 mod capture;
 mod config;
 mod app;
 mod editor;
 mod history;
 mod icons;
+mod instance;
 mod logo;
 mod mainwindow;
 mod overlay;
@@ -19,68 +24,44 @@ mod upload;
 
 use crate::app::{notify, set_clipboard_text, Command, Core};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
-use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
-    System::Threading::CreateMutexW,
-    UI::{
-        HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-        WindowsAndMessaging::{
-            DispatchMessageW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MB_ICONINFORMATION,
-            MSG, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
-        },
-    },
-};
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// Processa mensagens do Windows (bandeja e atalhos) enquanto nenhuma janela está aberta.
-fn pump_messages(timeout_ms: u32) -> bool {
-    unsafe {
-        MsgWaitForMultipleObjects(0, std::ptr::null(), 0, timeout_ms, QS_ALLINPUT);
-        let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            if msg.message == WM_QUIT {
-                return false;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-    true
+/// Comando pedido pela linha de comando (`PineShot --region` etc.).
+fn cli_command() -> Option<Command> {
+    std::env::args().skip(1).find_map(|a| instance::parse_command(&a))
 }
 
 fn main() {
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let name = wide("Local\\PineShot.PinheiroSolucoes.SingleInstance");
-        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let text = wide("O PineShot já está em execução.\nProcure o ícone do pinheiro na bandeja do sistema.");
-            let title = wide("PineShot");
-            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONINFORMATION);
-            return;
-        }
-    }
+    instance::init_platform();
+    let cli = cli_command();
+    let Some(server) = instance::acquire(cli.as_ref()) else {
+        return; // outra instância recebeu o pedido
+    };
 
     let silent = std::env::args().any(|a| a == "--silent" || a == "--tray");
     let core = Rc::new(RefCell::new(Core::new()));
-    {
+    if let Some(cmd) = cli {
+        core.borrow_mut().queue.push_back(cmd);
+    } else {
         let c = core.borrow();
         if c.settings.open_main_on_start && !silent {
             drop(c);
             core.borrow_mut().queue.push_back(Command::OpenMain);
-        } else {
+        } else if cfg!(windows) {
             notify("PineShot está rodando na bandeja. Use Ctrl+PrintScreen para capturar uma região.");
+        } else {
+            drop(c);
+            core.borrow_mut().queue.push_back(Command::OpenMain);
         }
     }
+    let mut server = server;
 
     let mut reopen_main = false;
+    let mut last_status = String::new();
     loop {
-        if !pump_messages(50) {
+        if !instance::pump_messages(50) {
             break;
         }
+        server.poll(&mut core.borrow_mut().queue);
         core.borrow_mut().poll();
 
         let next = core.borrow_mut().queue.pop_front();
@@ -129,6 +110,12 @@ fn main() {
             c if c.is_capture() => run_capture(&core, c),
             _ => {}
         }
+        // Registro no terminal (útil para diagnosticar no Linux).
+        let status = core.borrow().status.clone();
+        if !status.is_empty() && status != last_status {
+            eprintln!("PineShot: {status}");
+            last_status = status;
+        }
     }
 }
 
@@ -155,19 +142,26 @@ fn run_capture(core: &Rc<RefCell<Core>>, cmd: Command) {
     if delay > 0.0 && cmd != Command::ColorPicker {
         let end = std::time::Instant::now() + Duration::from_secs_f32(delay);
         while std::time::Instant::now() < end {
-            pump_messages(20);
+            instance::pump_messages(20);
         }
     }
 
     let vs = capture::virtual_screen();
+    let mut error = String::new();
+    let mut grab = |r: capture::IRect| match capture::capture_rect(r, cursor) {
+        Ok(i) => Some(i),
+        Err(e) => {
+            error = format!("{e:#}");
+            None
+        }
+    };
     let (img, kind) = match cmd {
-        Command::CaptureFullscreen => (capture::capture_rect(vs, cursor).ok(), "Tela inteira"),
-        Command::CaptureMonitor => (capture::capture_rect(capture::monitor_at_cursor(), cursor).ok(), "Monitor"),
+        Command::CaptureFullscreen => (grab(vs), "Tela inteira"),
+        Command::CaptureMonitor => (grab(capture::monitor_at_cursor()), "Monitor"),
         Command::CaptureActiveWindow => match capture::foreground_window_rect() {
-            Some((_title, r)) => {
-                let r = r.intersect(&vs).unwrap_or(vs);
-                (capture::capture_rect(r, cursor).ok(), "Janela")
-            }
+            Some((_title, r)) => (grab(r.intersect(&vs).unwrap_or(vs)), "Janela"),
+            // Sem acesso à janela ativa (ex.: Wayland): captura a tela inteira.
+            None if cfg!(not(windows)) => (grab(vs), "Tela inteira"),
             None => (None, "Janela"),
         },
         Command::CaptureRegion | Command::ColorPicker => {
@@ -216,7 +210,11 @@ fn run_capture(core: &Rc<RefCell<Core>>, cmd: Command) {
     };
 
     let Some(mut img) = img else {
-        core.borrow_mut().status = "Falha na captura.".into();
+        let msg = if error.is_empty() { "Falha na captura.".to_string() } else { format!("Falha na captura: {error}") };
+        if core.borrow().settings.after.notify {
+            notify(&msg);
+        }
+        core.borrow_mut().status = msg;
         return;
     };
 

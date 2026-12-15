@@ -225,7 +225,30 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
     Ok(buf.into_inner())
 }
 
+/// Liga/desliga a inicialização com a sessão (Linux: ~/.config/autostart/pineshot.desktop).
+#[cfg(target_os = "linux")]
+pub fn set_start_with_windows(enable: bool) -> Result<()> {
+    let dir = dirs::config_dir().ok_or_else(|| anyhow::anyhow!("sem pasta de configuração"))?.join("autostart");
+    let file = dir.join("pineshot.desktop");
+    if enable {
+        std::fs::create_dir_all(&dir)?;
+        // Dentro de um AppImage, o executável real é o próprio arquivo .AppImage.
+        let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).unwrap_or(std::env::current_exe()?);
+        std::fs::write(
+            &file,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=PineShot\nExec=\"{}\" --silent\nIcon=pineshot\nX-GNOME-Autostart-enabled=true\n",
+                exe.display()
+            ),
+        )?;
+    } else {
+        let _ = std::fs::remove_file(&file);
+    }
+    Ok(())
+}
+
 /// Liga/desliga a inicialização com o Windows (HKCU\...\Run).
+#[cfg(windows)]
 pub fn set_start_with_windows(enable: bool) -> Result<()> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
     use winreg::RegKey;

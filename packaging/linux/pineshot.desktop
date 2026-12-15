@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=PineShot
+GenericName=Captura de tela
+Comment=Capture, anote e compartilhe — Pinheiro Soluções
+Exec=PineShot %F
+Icon=pineshot
+Terminal=false
+Categories=Graphics;Utility;
+Keywords=screenshot;captura;print;gravação;gif;anotação;
+StartupWMClass=PineShot
+Actions=Region;Fullscreen;RecordGif;
+
+[Desktop Action Region]
+Name=Capturar região
+Exec=PineShot --region
+
+[Desktop Action Fullscreen]
+Name=Capturar tela inteira
+Exec=PineShot --fullscreen
+
+[Desktop Action RecordGif]
+Name=Gravar GIF
+Exec=PineShot --record-gif

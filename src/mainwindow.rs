@@ -320,7 +320,10 @@ impl MainApp {
                 SettingsTab::General => {
                     let s = &mut core.settings;
                     changed |= ui.checkbox(&mut s.open_main_on_start, "Abrir esta janela ao iniciar").changed();
-                    let r = ui.checkbox(&mut s.start_with_windows, "Iniciar com o Windows (minimizado na bandeja)");
+                    let r = ui.checkbox(
+                        &mut s.start_with_windows,
+                        if cfg!(windows) { "Iniciar com o Windows (minimizado na bandeja)" } else { "Iniciar com a sessão" },
+                    );
                     if r.changed() {
                         changed = true;
                         if let Err(e) = config::set_start_with_windows(s.start_with_windows) {

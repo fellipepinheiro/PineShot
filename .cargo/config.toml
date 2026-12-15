@@ -1,0 +1,4 @@
+# Embute o runtime do Visual C++ no executável: o PineShot.exe roda em qualquer
+# Windows 10/11 sem instalar o VC++ Redistributable nem o Rust.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -4,7 +4,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+#[cfg(windows)]
+use std::sync::Arc;
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -113,9 +115,11 @@ impl CustomUploader {
             url.push_str(&q.join("&"));
         }
 
-        let tls = native_tls::TlsConnector::new().context("TLS")?;
-        let agent = ureq::AgentBuilder::new()
-            .tls_connector(Arc::new(tls))
+        let agent = ureq::AgentBuilder::new();
+        // Windows: TLS do sistema (SChannel). Linux: rustls embutido (o AppImage não depende do OpenSSL da distro).
+        #[cfg(windows)]
+        let agent = agent.tls_connector(Arc::new(native_tls::TlsConnector::new().context("TLS")?));
+        let agent = agent
             .timeout(Duration::from_secs(120))
             .user_agent(concat!("PineShot/", env!("CARGO_PKG_VERSION")))
             .build();
