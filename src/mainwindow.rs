@@ -2,9 +2,11 @@
 
 use crate::{
     branding::{self, GOLD, MINT, PINE_LIGHT},
-    config::{self, ImageFormat, UploaderChoice},
+    audio::AudioSource,
+    config::{self, AfterCapture, ImageFormat, ShortenerChoice, UploaderChoice},
     app::{set_clipboard_text, Command, Core},
     upload::CustomUploader,
+    workflow::{Action, Workflow},
 };
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -23,7 +25,9 @@ enum SettingsTab {
     AfterCapture,
     Files,
     Hotkeys,
+    Workflows,
     Upload,
+    Shortener,
 }
 
 struct MainApp {
@@ -34,6 +38,8 @@ struct MainApp {
     logo_big: Option<TextureHandle>,
     thumbs: HashMap<u64, Option<TextureHandle>>,
     filter: String,
+    /// Idiomas de OCR instalados (consultados ao abrir as configurações).
+    ocr_langs: Option<Vec<String>>,
 }
 
 /// Mostra a janela principal; retorna quando ela é fechada.
@@ -60,6 +66,7 @@ pub fn run(core: Rc<RefCell<Core>>) {
                 logo_big: None,
                 thumbs: HashMap::new(),
                 filter: String::new(),
+                ocr_langs: None,
             }))
         }),
     );
@@ -107,6 +114,10 @@ impl MainApp {
     }
 
     fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.home_content(ui, ctx));
+    }
+
+    fn home_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let w = ((ui.available_width() - 12.0) / 2.0).clamp(220.0, 420.0);
         BTN_W.with(|c| c.set(w));
         ui.add_space(6.0);
@@ -128,7 +139,33 @@ impl MainApp {
                 self.request(ctx, Command::CaptureMonitor);
             }
             ui.end_row();
+            if big_button(ui, "⬇", "Com rolagem", &format!("{} · Esc encerra", sub(&hk.scroll))) {
+                self.request(ctx, Command::CaptureScroll);
+            }
+            ui.end_row();
         });
+        let flows: Vec<(u64, String, String)> = self
+            .core
+            .borrow()
+            .settings
+            .workflows
+            .iter()
+            .map(|w| (w.id, w.name.clone(), format!("{} · {}", w.action.label(), sub(&w.hotkey))))
+            .collect();
+        if !flows.is_empty() {
+            ui.add_space(14.0);
+            ui.label(RichText::new("Fluxos de trabalho").font(branding::heading_font(18.0)).color(PINE_LIGHT));
+            egui::Grid::new("flow-grid").num_columns(2).spacing([12.0, 12.0]).show(ui, |ui| {
+                for (i, (id, name, desc)) in flows.iter().enumerate() {
+                    if big_button(ui, "▶", name, desc) {
+                        self.request(ctx, Command::Workflow(*id));
+                    }
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+        }
         ui.add_space(14.0);
         ui.label(RichText::new("Gravar tela").font(branding::heading_font(18.0)).color(PINE_LIGHT));
         egui::Grid::new("rec-grid").num_columns(2).spacing([12.0, 12.0]).show(ui, |ui| {
@@ -140,19 +177,38 @@ impl MainApp {
             }
             ui.end_row();
         });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Áudio do MP4:");
+            let mut core = self.core.borrow_mut();
+            if audio_combo(ui, &mut core.settings.audio, "home-audio") {
+                core.settings.save();
+            }
+        });
         ui.add_space(14.0);
         ui.label(RichText::new("Ferramentas").font(branding::heading_font(18.0)).color(PINE_LIGHT));
         egui::Grid::new("tools-grid").num_columns(2).spacing([12.0, 12.0]).show(ui, |ui| {
+            if big_button(ui, "🔎", "Copiar texto (OCR)", "reconhece o texto de uma área da tela") {
+                self.request(ctx, Command::Ocr);
+            }
+            if big_button(ui, "🔳", "Ler QR code", "lê os códigos de uma área da tela") {
+                self.request(ctx, Command::ReadQr);
+            }
+            ui.end_row();
+            if big_button(ui, "🔗", "Encurtar link", "encurta o link que você copiou") {
+                self.core.borrow_mut().shorten_clipboard();
+            }
             if big_button(ui, "🎨", "Seletor de cor", "copia o #HEX de qualquer pixel") {
                 self.request(ctx, Command::ColorPicker);
             }
+            ui.end_row();
             if big_button(ui, "✏", "Abrir no editor…", "anote uma imagem existente") {
                 self.request(ctx, Command::EditImage(None));
             }
-            ui.end_row();
             if big_button(ui, "⬆", "Enviar arquivo…", "upload para o destino configurado") {
                 self.request(ctx, Command::UploadFile(None));
             }
+            ui.end_row();
             if big_button(ui, "🗁", "Pasta de capturas", "abre no Explorer") {
                 self.request(ctx, Command::OpenFolder);
             }
@@ -167,6 +223,7 @@ impl MainApp {
         if a.save_file { steps.push("salvar"); }
         if a.copy_image { steps.push("copiar imagem"); }
         if a.upload { steps.push("enviar"); }
+        if a.upload && a.shorten_url { steps.push("encurtar link"); }
         if a.upload && a.copy_url { steps.push("copiar link"); }
         ui.label(RichText::new(format!("Após a captura: {}", if steps.is_empty() { "nada".into() } else { steps.join(" → ") })).weak());
     }
@@ -194,6 +251,7 @@ impl MainApp {
                     f.is_empty()
                         || i.time.to_lowercase().contains(&f)
                         || i.kind.to_lowercase().contains(&f)
+                        || i.short_url.as_deref().unwrap_or("").to_lowercase().contains(&f)
                         || i.url.as_deref().unwrap_or("").to_lowercase().contains(&f)
                         || i.file_path.as_ref().map(|p| p.display().to_string().to_lowercase().contains(&f)).unwrap_or(false)
                 })
@@ -252,7 +310,7 @@ impl MainApp {
                             if let Some(p) = &item.file_path {
                                 ui.label(RichText::new(p.display().to_string()).size(12.0));
                             }
-                            if let Some(u) = &item.url {
+                            for u in [&item.short_url, &item.url].into_iter().flatten() {
                                 ui.hyperlink_to(RichText::new(u).size(12.5), u);
                             }
                             ui.horizontal(|ui| {
@@ -273,7 +331,7 @@ impl MainApp {
                                         set_clipboard_text(&p.display().to_string());
                                     }
                                 }
-                                if let Some(u) = &item.url {
+                                if let Some(u) = item.short_url.as_ref().or(item.url.as_ref()) {
                                     if ui.small_button("Copiar link").clicked() {
                                         set_clipboard_text(u);
                                     }
@@ -306,13 +364,16 @@ impl MainApp {
                 (SettingsTab::AfterCapture, "Após a captura"),
                 (SettingsTab::Files, "Arquivos"),
                 (SettingsTab::Hotkeys, "Atalhos"),
+                (SettingsTab::Workflows, "Fluxos"),
                 (SettingsTab::Upload, "Upload"),
+                (SettingsTab::Shortener, "Encurtador"),
             ] {
                 ui.selectable_value(&mut self.stab, t, name);
             }
         });
         ui.separator();
 
+        let ocr_langs = self.ocr_langs.get_or_insert_with(crate::ocr::languages).clone();
         let mut core = self.core.borrow_mut();
         let mut changed = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -343,6 +404,24 @@ impl MainApp {
                         changed |= ui.add(egui::Slider::new(&mut s.gif_fps, 2..=30)).changed();
                     });
                     ui.horizontal(|ui| {
+                        ui.label("Áudio na gravação MP4:");
+                        changed |= audio_combo(ui, &mut s.audio, "cfg-audio");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Idioma do OCR:");
+                        let auto = "Automático";
+                        let cur = if s.ocr_language.is_empty() { auto.to_string() } else { s.ocr_language.clone() };
+                        egui::ComboBox::from_id_salt("ocr-lang").selected_text(cur).show_ui(ui, |ui| {
+                            changed |= ui.selectable_value(&mut s.ocr_language, String::new(), auto).changed();
+                            for l in &ocr_langs {
+                                changed |= ui.selectable_value(&mut s.ocr_language, l.clone(), l).changed();
+                            }
+                        });
+                        if ocr_langs.is_empty() {
+                            ui.label(RichText::new("nenhum idioma de OCR instalado").weak());
+                        }
+                    });
+                    ui.horizontal(|ui| {
                         ui.label("Atraso antes de capturar:");
                         changed |= ui.add(egui::Slider::new(&mut s.capture_delay_secs, 0.0..=10.0).step_by(0.5).suffix(" s")).changed();
                     });
@@ -352,13 +431,7 @@ impl MainApp {
                     let a = &mut core.settings.after;
                     ui.label(RichText::new("Tarefas executadas automaticamente após cada captura:").weak());
                     ui.add_space(4.0);
-                    changed |= ui.checkbox(&mut a.open_editor, "Abrir no editor de anotações").changed();
-                    changed |= ui.checkbox(&mut a.save_file, "Salvar imagem em arquivo").changed();
-                    changed |= ui.checkbox(&mut a.copy_image, "Copiar imagem para a área de transferência").changed();
-                    changed |= ui.checkbox(&mut a.upload, "Enviar (upload) para o destino configurado").changed();
-                    ui.add_enabled_ui(a.upload, |ui| {
-                        changed |= ui.checkbox(&mut a.copy_url, "Copiar o link após o upload").changed();
-                    });
+                    changed |= after_editor(ui, a, false);
                 }
                 SettingsTab::Files => {
                     let s = &mut core.settings;
@@ -409,6 +482,10 @@ impl MainApp {
                             ("Seletor de cor", &mut h.color_picker),
                             ("Gravar vídeo (MP4)", &mut h.record_video),
                             ("Gravar GIF", &mut h.record_gif),
+                            ("Captura com rolagem", &mut h.scroll),
+                            ("Copiar texto (OCR)", &mut h.ocr),
+                            ("Ler QR code", &mut h.qr),
+                            ("Encurtar link copiado", &mut h.shorten),
                         ] {
                             ui.label(label);
                             changed |= ui.add(egui::TextEdit::singleline(val).desired_width(260.0)).changed();
@@ -429,6 +506,83 @@ impl MainApp {
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Dica: no Windows 11, desative “Usar a tecla Print Screen para abrir a captura de tela” em Configurações › Acessibilidade › Teclado para liberar a tecla PrintScreen.").weak().size(12.5));
+                }
+                SettingsTab::Workflows => {
+                    ui.label(RichText::new("Cada fluxo tem ação, atalho e tarefas próprias. Ele aparece na tela inicial e no menu da bandeja.").weak());
+                    ui.add_space(4.0);
+                    let mut flows_changed = false;
+                    let s = &mut core.settings;
+                    if ui.add(branding::primary_button("Novo fluxo")).clicked() {
+                        let id = s.workflows.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+                        s.workflows.push(Workflow { id, name: format!("Fluxo {id}"), after: s.after.clone(), ..Default::default() });
+                        flows_changed = true;
+                    }
+                    let names: Vec<String> = s.custom_uploaders.iter().map(|u| u.name.clone()).collect();
+                    let mut delete = None;
+                    for (i, w) in s.workflows.iter_mut().enumerate() {
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style()).fill(branding::BG_ALT).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            flows_changed |= workflow_editor(ui, w, &names);
+                            if ui.small_button("Excluir fluxo").clicked() {
+                                delete = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = delete {
+                        s.workflows.remove(i);
+                        core.apply_hotkeys(); // libera o atalho do fluxo excluído
+                        flows_changed = true;
+                    }
+                    if flows_changed {
+                        core.refresh_tray();
+                        changed = true;
+                    }
+                    if !core.settings.workflows.is_empty() {
+                        ui.add_space(6.0);
+                        if ui.add(branding::primary_button("Aplicar atalhos")).clicked() {
+                            core.apply_hotkeys();
+                        }
+                        for (name, res) in &core.hotkey_status {
+                            if let Err(e) = res {
+                                ui.label(RichText::new(format!("✖ {name} — {e}")).color(Color32::from_rgb(0xE5, 0x73, 0x73)));
+                            }
+                        }
+                    }
+                }
+                SettingsTab::Shortener => {
+                    let s = &mut core.settings;
+                    ui.horizontal(|ui| {
+                        ui.label("Serviço:");
+                        egui::ComboBox::from_id_salt("shortener").width(260.0).selected_text(s.shortener.label()).show_ui(ui, |ui| {
+                            for o in ShortenerChoice::ALL {
+                                changed |= ui.selectable_value(&mut s.shortener, o, o.label()).changed();
+                            }
+                        });
+                    });
+                    ui.label(RichText::new("O link é enviado ao serviço escolhido e quem tiver o link curto consegue abri-lo. Não encurte links confidenciais em serviços públicos.").weak().size(12.5));
+                    ui.add_space(6.0);
+                    changed |= ui.checkbox(&mut s.after.shorten_url, "Encurtar automaticamente o link dos uploads").changed();
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("Encurtadores personalizados").default_open(s.shortener == ShortenerChoice::Custom).show(ui, |ui| {
+                        ui.label(RichText::new("Compatível com .sxcu do tipo URLShortener (YOURLS, Shlink, Kutt…). Use {input} onde vai o link original.").weak().size(12.5));
+                        ui.horizontal(|ui| {
+                            if ui.button("Importar .sxcu…").clicked() && import_sxcu(&mut s.custom_shorteners, &mut s.active_shortener) {
+                                s.shortener = ShortenerChoice::Custom;
+                                changed = true;
+                            }
+                            if ui.button("Adicionar manualmente").clicked() {
+                                s.custom_shorteners.push(CustomUploader::new_shortener_template());
+                                s.active_shortener = s.custom_shorteners.len() - 1;
+                                changed = true;
+                            }
+                        });
+                        changed |= custom_list(ui, &mut s.custom_shorteners, &mut s.active_shortener, "short");
+                    });
+                    ui.add_space(8.0);
+                    if ui.button("Encurtar link copiado").clicked() {
+                        core.shorten_clipboard();
+                    }
                 }
                 SettingsTab::Upload => {
                     let s = &mut core.settings;
@@ -462,23 +616,9 @@ impl MainApp {
                         ui.label(RichText::new("Compatível com arquivos .sxcu (Custom Uploader). Use {json:caminho}, {response} e {filename} nos modelos.").weak().size(12.5));
                         ui.horizontal(|ui| {
                             if ui.button("Importar .sxcu…").clicked() {
-                                if let Some(paths) = rfd::FileDialog::new().add_filter("Custom uploader", &["sxcu", "json"]).pick_files() {
-                                    for p in paths {
-                                        match CustomUploader::from_sxcu(&p) {
-                                            Ok(u) => {
-                                                s.custom_uploaders.push(u);
-                                                s.active_custom = s.custom_uploaders.len() - 1;
-                                                s.uploader = UploaderChoice::Custom;
-                                                changed = true;
-                                            }
-                                            Err(e) => {
-                                                rfd::MessageDialog::new()
-                                                    .set_title("PineShot")
-                                                    .set_description(format!("Não foi possível importar {}:\n{e:#}", p.display()))
-                                                    .show();
-                                            }
-                                        }
-                                    }
+                                if import_sxcu(&mut s.custom_uploaders, &mut s.active_custom) {
+                                    s.uploader = UploaderChoice::Custom;
+                                    changed = true;
                                 }
                             }
                             if ui.button("Adicionar manualmente").clicked() {
@@ -487,76 +627,7 @@ impl MainApp {
                                 changed = true;
                             }
                         });
-                        let mut delete: Option<usize> = None;
-                        for i in 0..s.custom_uploaders.len() {
-                            let active = s.active_custom == i;
-                            egui::Frame::group(ui.style()).fill(branding::BG_ALT).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    if ui.radio(active, "").clicked() {
-                                        s.active_custom = i;
-                                        changed = true;
-                                    }
-                                    let u = &mut s.custom_uploaders[i];
-                                    changed |= ui.add(egui::TextEdit::singleline(&mut u.name).desired_width(180.0)).changed();
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("Excluir").clicked() {
-                                            delete = Some(i);
-                                        }
-                                    });
-                                });
-                                let u = &mut s.custom_uploaders[i];
-                                egui::CollapsingHeader::new("Detalhes").id_salt(("up", i)).show(ui, |ui| {
-                                    egui::Grid::new(("upg", i)).num_columns(2).show(ui, |ui| {
-                                        ui.label("Método");
-                                        changed |= ui.text_edit_singleline(&mut u.request_method).changed();
-                                        ui.end_row();
-                                        ui.label("URL de envio");
-                                        changed |= ui.add(egui::TextEdit::singleline(&mut u.request_url).desired_width(380.0)).changed();
-                                        ui.end_row();
-                                        ui.label("Corpo");
-                                        egui::ComboBox::from_id_salt(("body", i)).selected_text(u.body.clone()).show_ui(ui, |ui| {
-                                            for b in ["MultipartFormData", "Binary", "FormURLEncoded", "JSON", "None"] {
-                                                changed |= ui.selectable_value(&mut u.body, b.to_string(), b).changed();
-                                            }
-                                        });
-                                        ui.end_row();
-                                        ui.label("Campo do arquivo");
-                                        changed |= ui.text_edit_singleline(&mut u.file_form_name).changed();
-                                        ui.end_row();
-                                        ui.label("URL (resultado)");
-                                        changed |= ui.add(egui::TextEdit::singleline(&mut u.url).desired_width(380.0)).changed();
-                                        ui.end_row();
-                                        ui.label("URL de exclusão");
-                                        changed |= ui.add(egui::TextEdit::singleline(&mut u.deletion_url).desired_width(380.0)).changed();
-                                        ui.end_row();
-                                        ui.label("Cabeçalhos");
-                                        changed |= kv_editor(ui, &mut u.headers, ("h", i));
-                                        ui.end_row();
-                                        ui.label("Argumentos");
-                                        changed |= kv_editor(ui, &mut u.arguments, ("a", i));
-                                        ui.end_row();
-                                        ui.label("Parâmetros (query)");
-                                        changed |= kv_editor(ui, &mut u.parameters, ("p", i));
-                                        ui.end_row();
-                                    });
-                                    if ui.button("Exportar .sxcu…").clicked() {
-                                        if let Some(p) = rfd::FileDialog::new().set_file_name(format!("{}.sxcu", u.name)).add_filter("Custom uploader", &["sxcu"]).save_file() {
-                                            if let Ok(json) = serde_json::to_string_pretty(&*u) {
-                                                let _ = std::fs::write(p, json);
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-                        }
-                        if let Some(i) = delete {
-                            s.custom_uploaders.remove(i);
-                            if s.active_custom >= s.custom_uploaders.len() {
-                                s.active_custom = s.custom_uploaders.len().saturating_sub(1);
-                            }
-                            changed = true;
-                        }
+                        changed |= custom_list(ui, &mut s.custom_uploaders, &mut s.active_custom, "up");
                     });
                     ui.add_space(8.0);
                     if ui.button("Testar envio").on_hover_text("Envia uma imagem de teste (logo do PineShot)").clicked() {
@@ -564,7 +635,8 @@ impl MainApp {
                             Some(up) => {
                                 let logo = image::RgbaImage::from_raw(128, 128, crate::logo::logo_rgba(128)).unwrap();
                                 if let Ok(data) = config::encode_png(&logo) {
-                                    core.start_upload(up, "pineshot-teste.png".into(), data, None);
+                                    let job = core.settings.default_job();
+                                    core.start_upload(up, &job, "pineshot-teste.png".into(), data, None);
                                 }
                             }
                             None => core.status = "Escolha um destino de upload primeiro.".into(),
@@ -593,11 +665,189 @@ impl MainApp {
             ui.label("Um produto");
             ui.label(RichText::new(branding::COMPANY).font(branding::heading_font(20.0)).color(GOLD));
             ui.add_space(18.0);
-            ui.label(RichText::new("Captura de região, janela, monitor e tela inteira · editor de anotações\nseletor de cor · upload para Imgur ou servidores próprios (.sxcu) · histórico").weak());
+            ui.label(RichText::new("Captura de região, janela, monitor e tela inteira · editor de anotações\nrolagem · gravação com áudio · OCR · QR code · fluxos de trabalho · seletor de cor\nupload para Imgur ou servidores próprios (.sxcu) · histórico").weak());
             ui.add_space(10.0);
             ui.label(RichText::new("Feito em Rust com egui.").weak().size(12.0));
         });
     }
+}
+
+/// Lista editável de destinos personalizados (uploaders ou encurtadores).
+fn custom_list(ui: &mut egui::Ui, list: &mut Vec<CustomUploader>, active: &mut usize, salt: &'static str) -> bool {
+    let mut changed = false;
+    let mut delete: Option<usize> = None;
+    for i in 0..list.len() {
+        let is_active = *active == i;
+        egui::Frame::group(ui.style()).fill(branding::BG_ALT).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.radio(is_active, "").clicked() {
+                    *active = i;
+                    changed = true;
+                }
+                let u = &mut list[i];
+                changed |= ui.add(egui::TextEdit::singleline(&mut u.name).desired_width(180.0)).changed();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Excluir").clicked() {
+                        delete = Some(i);
+                    }
+                });
+            });
+            let u = &mut list[i];
+            egui::CollapsingHeader::new("Detalhes").id_salt((salt, "up", i)).show(ui, |ui| {
+                egui::Grid::new((salt, "upg", i)).num_columns(2).show(ui, |ui| {
+                    ui.label("Método");
+                    changed |= ui.text_edit_singleline(&mut u.request_method).changed();
+                    ui.end_row();
+                    ui.label("URL de envio");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut u.request_url).desired_width(380.0)).changed();
+                    ui.end_row();
+                    ui.label("Corpo");
+                    egui::ComboBox::from_id_salt((salt, "body", i)).selected_text(u.body.clone()).show_ui(ui, |ui| {
+                        for b in ["MultipartFormData", "Binary", "FormURLEncoded", "JSON", "None"] {
+                            changed |= ui.selectable_value(&mut u.body, b.to_string(), b).changed();
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Campo do arquivo");
+                    changed |= ui.text_edit_singleline(&mut u.file_form_name).changed();
+                    ui.end_row();
+                    ui.label("URL (resultado)");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut u.url).desired_width(380.0)).changed();
+                    ui.end_row();
+                    ui.label("URL de exclusão");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut u.deletion_url).desired_width(380.0)).changed();
+                    ui.end_row();
+                    ui.label("Cabeçalhos");
+                    changed |= kv_editor(ui, &mut u.headers, (salt, "h", i));
+                    ui.end_row();
+                    ui.label("Argumentos");
+                    changed |= kv_editor(ui, &mut u.arguments, (salt, "a", i));
+                    ui.end_row();
+                    ui.label("Parâmetros (query)");
+                    changed |= kv_editor(ui, &mut u.parameters, (salt, "p", i));
+                    ui.end_row();
+                });
+                if ui.button("Exportar .sxcu…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().set_file_name(format!("{}.sxcu", u.name)).add_filter("Custom uploader", &["sxcu"]).save_file() {
+                        if let Ok(json) = serde_json::to_string_pretty(&*u) {
+                            let _ = std::fs::write(p, json);
+                        }
+                    }
+                }
+            });
+        });
+    }
+    if let Some(i) = delete {
+        list.remove(i);
+        if *active >= list.len() {
+            *active = list.len().saturating_sub(1);
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Importa arquivos .sxcu para `list`; devolve se algo foi adicionado.
+fn import_sxcu(list: &mut Vec<CustomUploader>, active: &mut usize) -> bool {
+    let mut added = false;
+    for p in rfd::FileDialog::new().add_filter("Custom uploader", &["sxcu", "json"]).pick_files().unwrap_or_default() {
+        match CustomUploader::from_sxcu(&p) {
+            Ok(u) => {
+                list.push(u);
+                *active = list.len() - 1;
+                added = true;
+            }
+            Err(e) => {
+                rfd::MessageDialog::new()
+                    .set_title("PineShot")
+                    .set_description(format!("Não foi possível importar {}:\n{e:#}", p.display()))
+                    .show();
+            }
+        }
+    }
+    added
+}
+
+fn workflow_editor(ui: &mut egui::Ui, w: &mut Workflow, uploaders: &[String]) -> bool {
+    let mut changed = false;
+    let id = w.id;
+    egui::Grid::new(("wf", id)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Nome");
+        changed |= ui.add(egui::TextEdit::singleline(&mut w.name).desired_width(260.0)).changed();
+        ui.end_row();
+        ui.label("Ação");
+        egui::ComboBox::from_id_salt(("wf-act", id)).width(220.0).selected_text(w.action.label()).show_ui(ui, |ui| {
+            for a in Action::ALL {
+                changed |= ui.selectable_value(&mut w.action, a, a.label()).changed();
+            }
+        });
+        ui.end_row();
+        ui.label("Atalho");
+        changed |= ui.add(egui::TextEdit::singleline(&mut w.hotkey).desired_width(220.0).hint_text("ex.: Ctrl+Alt+Digit1")).changed();
+        ui.end_row();
+        ui.label("Atraso");
+        changed |= ui.add(egui::Slider::new(&mut w.delay_secs, 0.0..=10.0).step_by(0.5).suffix(" s")).changed();
+        ui.end_row();
+        if w.action == Action::RecordVideo {
+            ui.label("Áudio");
+            changed |= audio_combo(ui, &mut w.audio, ("wf-audio", id));
+            ui.end_row();
+        }
+        if !w.action.is_text() && w.after.upload {
+            ui.label("Destino do upload");
+            let text = match w.uploader {
+                None => "Padrão das configurações".to_string(),
+                Some(UploaderChoice::None) => "Nenhum".into(),
+                Some(UploaderChoice::Imgur) => "Imgur".into(),
+                Some(UploaderChoice::Custom) => w.custom_uploader.clone(),
+            };
+            egui::ComboBox::from_id_salt(("wf-up", id)).width(220.0).selected_text(text).show_ui(ui, |ui| {
+                changed |= ui.selectable_value(&mut w.uploader, None, "Padrão das configurações").changed();
+                changed |= ui.selectable_value(&mut w.uploader, Some(UploaderChoice::Imgur), "Imgur").changed();
+                for n in uploaders {
+                    let on = w.uploader == Some(UploaderChoice::Custom) && w.custom_uploader == *n;
+                    if ui.selectable_label(on, n).clicked() {
+                        w.uploader = Some(UploaderChoice::Custom);
+                        w.custom_uploader = n.clone();
+                        changed = true;
+                    }
+                }
+            });
+            ui.end_row();
+        }
+    });
+    if !w.action.is_text() {
+        changed |= after_editor(ui, &mut w.after, w.action.is_recording());
+    }
+    changed |= ui.checkbox(&mut w.after.notify, "Mostrar notificação").changed();
+    changed
+}
+
+fn after_editor(ui: &mut egui::Ui, a: &mut AfterCapture, recording: bool) -> bool {
+    let mut changed = false;
+    if !recording {
+        changed |= ui.checkbox(&mut a.open_editor, "Abrir no editor de anotações").changed();
+        changed |= ui.checkbox(&mut a.save_file, "Salvar imagem em arquivo").changed();
+    }
+    let copy = if recording { "Copiar o caminho do arquivo" } else { "Copiar imagem para a área de transferência" };
+    changed |= ui.checkbox(&mut a.copy_image, copy).changed();
+    changed |= ui.checkbox(&mut a.upload, "Enviar (upload) para o destino configurado").changed();
+    ui.add_enabled_ui(a.upload, |ui| {
+        changed |= ui.checkbox(&mut a.shorten_url, "Encurtar o link após o upload").changed();
+        changed |= ui.checkbox(&mut a.copy_url, "Copiar o link após o upload").changed();
+    });
+    changed
+}
+
+fn audio_combo(ui: &mut egui::Ui, a: &mut AudioSource, salt: impl std::hash::Hash) -> bool {
+    let before = *a;
+    egui::ComboBox::from_id_salt(salt).width(170.0).selected_text(a.label()).show_ui(ui, |ui| {
+        for o in AudioSource::ALL {
+            ui.selectable_value(a, o, o.label());
+        }
+    });
+    *a != before
 }
 
 fn kv_editor(ui: &mut egui::Ui, map: &mut std::collections::BTreeMap<String, String>, id: impl std::hash::Hash) -> bool {

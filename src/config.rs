@@ -1,6 +1,10 @@
 //! Configurações persistentes (%APPDATA%\PineShot\settings.json).
 
-use crate::upload::CustomUploader;
+use crate::{
+    audio::AudioSource,
+    upload::CustomUploader,
+    workflow::{Job, Workflow},
+};
 use anyhow::{Context, Result};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,28 @@ pub enum UploaderChoice {
     Custom,
 }
 
+/// Serviço usado para encurtar links.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShortenerChoice {
+    IsGd,
+    VGd,
+    TinyUrl,
+    Custom,
+}
+
+impl ShortenerChoice {
+    pub const ALL: [ShortenerChoice; 4] = [Self::IsGd, Self::VGd, Self::TinyUrl, Self::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IsGd => "is.gd",
+            Self::VGd => "v.gd (mostra o destino antes de abrir)",
+            Self::TinyUrl => "TinyURL",
+            Self::Custom => "Personalizado (.sxcu)",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct AfterCapture {
@@ -35,13 +61,15 @@ pub struct AfterCapture {
     pub save_file: bool,
     pub copy_image: bool,
     pub upload: bool,
+    /// Encurta o link do upload antes de copiar.
+    pub shorten_url: bool,
     pub copy_url: bool,
     pub notify: bool,
 }
 
 impl Default for AfterCapture {
     fn default() -> Self {
-        Self { open_editor: false, save_file: true, copy_image: true, upload: false, copy_url: true, notify: true }
+        Self { open_editor: false, save_file: true, copy_image: true, upload: false, shorten_url: false, copy_url: true, notify: true }
     }
 }
 
@@ -55,6 +83,10 @@ pub struct HotkeySettings {
     pub color_picker: String,
     pub record_video: String,
     pub record_gif: String,
+    pub ocr: String,
+    pub qr: String,
+    pub scroll: String,
+    pub shorten: String,
 }
 
 impl Default for HotkeySettings {
@@ -67,6 +99,10 @@ impl Default for HotkeySettings {
             color_picker: String::new(),
             record_video: "Ctrl+Shift+PrintScreen".into(),
             record_gif: "Ctrl+Alt+PrintScreen".into(),
+            ocr: String::new(),
+            qr: String::new(),
+            scroll: String::new(),
+            shorten: String::new(),
         }
     }
 }
@@ -82,6 +118,10 @@ pub struct Settings {
     pub region_annotate: bool,
     pub video_fps: u32,
     pub gif_fps: u32,
+    /// Áudio gravado junto com o MP4.
+    pub audio: AudioSource,
+    /// Idioma do OCR (vazio = automático).
+    pub ocr_language: String,
     pub after: AfterCapture,
     pub save_folder: PathBuf,
     pub monthly_subfolder: bool,
@@ -93,6 +133,10 @@ pub struct Settings {
     pub imgur_client_id: String,
     pub custom_uploaders: Vec<CustomUploader>,
     pub active_custom: usize,
+    pub shortener: ShortenerChoice,
+    pub custom_shorteners: Vec<CustomUploader>,
+    pub active_shortener: usize,
+    pub workflows: Vec<Workflow>,
 }
 
 impl Default for Settings {
@@ -105,6 +149,8 @@ impl Default for Settings {
             region_annotate: true,
             video_fps: 30,
             gif_fps: 15,
+            audio: AudioSource::None,
+            ocr_language: String::new(),
             after: AfterCapture::default(),
             save_folder: default_save_folder(),
             monthly_subfolder: true,
@@ -116,6 +162,10 @@ impl Default for Settings {
             imgur_client_id: String::new(),
             custom_uploaders: Vec::new(),
             active_custom: 0,
+            shortener: ShortenerChoice::IsGd,
+            custom_shorteners: Vec::new(),
+            active_shortener: 0,
+            workflows: Vec::new(),
         }
     }
 }
@@ -176,6 +226,51 @@ impl Settings {
             UploaderChoice::Imgur => Some(CustomUploader::imgur(&self.imgur_client_id)),
             UploaderChoice::Custom => self.custom_uploaders.get(self.active_custom).cloned(),
         }
+    }
+}
+
+impl Settings {
+    pub fn active_shortener(&self) -> Option<CustomUploader> {
+        Some(match self.shortener {
+            ShortenerChoice::IsGd => CustomUploader::simple_shortener("is.gd", "https://is.gd/create.php?format=simple&url={input}"),
+            ShortenerChoice::VGd => CustomUploader::simple_shortener("v.gd", "https://v.gd/create.php?format=simple&url={input}"),
+            ShortenerChoice::TinyUrl => CustomUploader::simple_shortener("TinyURL", "https://tinyurl.com/api-create.php?url={input}"),
+            ShortenerChoice::Custom => return self.custom_shorteners.get(self.active_shortener).cloned(),
+        })
+    }
+
+    /// Opções das capturas comuns (fora dos fluxos de trabalho).
+    pub fn default_job(&self) -> Job {
+        Job {
+            name: None,
+            after: self.after.clone(),
+            uploader: self.active_uploader(),
+            shortener: self.active_shortener(),
+            delay: self.capture_delay_secs,
+            audio: self.audio,
+        }
+    }
+
+    /// Opções de um fluxo de trabalho.
+    pub fn workflow_job(&self, w: &Workflow) -> Job {
+        Job {
+            name: Some(w.name.clone()),
+            after: w.after.clone(),
+            uploader: match w.uploader {
+                None => self.active_uploader(),
+                Some(UploaderChoice::None) => None,
+                Some(UploaderChoice::Imgur) => Some(CustomUploader::imgur(&self.imgur_client_id)),
+                // Por nome: a posição na lista muda quando um uploader é excluído.
+                Some(UploaderChoice::Custom) => self.custom_uploaders.iter().find(|u| u.name == w.custom_uploader).cloned(),
+            },
+            shortener: self.active_shortener(),
+            delay: w.delay_secs,
+            audio: w.audio,
+        }
+    }
+
+    pub fn workflow(&self, id: u64) -> Option<&Workflow> {
+        self.workflows.iter().find(|w| w.id == id)
     }
 }
 

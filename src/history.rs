@@ -11,6 +11,7 @@ pub struct HistoryItem {
     pub kind: String,
     pub file_path: Option<PathBuf>,
     pub url: Option<String>,
+    pub short_url: Option<String>,
     pub deletion_url: Option<String>,
     pub width: u32,
     pub height: u32,

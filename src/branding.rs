@@ -92,6 +92,24 @@ pub fn apply_theme(ctx: &egui::Context) {
     });
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Os ícones de texto da interface precisam existir nas fontes (senão viram quadrados).
+    #[test]
+    fn glifos_existem() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let missing: Vec<char> = "▣🖵🗖🖥⬇▶⏺🎞🔎🔳🔗🎨✏⬆🗁✔✖●⏹"
+            .chars()
+            .filter(|c| !ctx.fonts(|f| f.has_glyph(&heading_font(16.0), *c)))
+            .collect();
+        assert!(missing.is_empty(), "sem glifo: {missing:?}");
+    }
+}
+
 /// Cabeçalho com logo + nome do produto + empresa.
 pub fn header(ui: &mut egui::Ui, logo: &TextureHandle) {
     ui.horizontal(|ui| {

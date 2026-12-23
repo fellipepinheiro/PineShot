@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod branding;
 #[cfg(windows)]
 mod capture;
@@ -14,15 +15,24 @@ mod app;
 mod editor;
 mod history;
 mod icons;
+mod input;
 mod instance;
 mod logo;
 mod mainwindow;
+mod ocr;
 mod overlay;
+mod qr;
 mod record;
 mod render;
+mod scroll;
+mod textwindow;
 mod upload;
+mod workflow;
 
-use crate::app::{notify, set_clipboard_text, Command, Core};
+use crate::{
+    app::{notify, set_clipboard_text, Command, Core},
+    workflow::Job,
+};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 /// Comando pedido pela linha de comando (`PineShot --region` etc.).
@@ -38,7 +48,7 @@ fn main() {
     };
 
     let silent = std::env::args().any(|a| a == "--silent" || a == "--tray");
-    let core = Rc::new(RefCell::new(Core::new()));
+    let core = Rc::new(RefCell::new(Core::new(server)));
     if let Some(cmd) = cli {
         core.borrow_mut().queue.push_back(cmd);
     } else {
@@ -53,15 +63,12 @@ fn main() {
             core.borrow_mut().queue.push_back(Command::OpenMain);
         }
     }
-    let mut server = server;
-
     let mut reopen_main = false;
     let mut last_status = String::new();
     loop {
         if !instance::pump_messages(50) {
             break;
         }
-        server.poll(&mut core.borrow_mut().queue);
         core.borrow_mut().poll();
 
         let next = core.borrow_mut().queue.pop_front();
@@ -107,7 +114,12 @@ fn main() {
                     edit_file(&core, p);
                 }
             }
-            c if c.is_capture() => run_capture(&core, c),
+            Command::ShortenClipboard => core.borrow_mut().shorten_clipboard(),
+            Command::Workflow(_) | Command::WorkflowNamed(_) => run_workflow(&core, &cmd),
+            c if c.is_capture() => {
+                let job = core.borrow().settings.default_job();
+                run_capture(&core, c, &job)
+            }
             _ => {}
         }
         // Registro no terminal (útil para diagnosticar no Linux).
@@ -124,7 +136,8 @@ fn edit_file(core: &Rc<RefCell<Core>>, p: PathBuf) {
         Ok(img) => {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("imagem").to_string();
             if let Some(out) = editor::run(img.to_rgba8(), core.clone(), &name) {
-                core.borrow_mut().process_image(out, "Edição");
+                let job = core.borrow().settings.default_job();
+                core.borrow_mut().process_image(out, "Edição", &job);
             }
         }
         Err(e) => {
@@ -134,13 +147,78 @@ fn edit_file(core: &Rc<RefCell<Core>>, p: PathBuf) {
     }
 }
 
-fn run_capture(core: &Rc<RefCell<Core>>, cmd: Command) {
-    let (delay, cursor, mut open_editor, annotate) = {
+fn run_workflow(core: &Rc<RefCell<Core>>, cmd: &Command) {
+    let found = {
         let c = core.borrow();
-        (c.settings.capture_delay_secs, c.settings.include_cursor, c.settings.after.open_editor, c.settings.region_annotate)
+        let s = &c.settings;
+        match cmd {
+            Command::Workflow(id) => s.workflow(*id),
+            Command::WorkflowNamed(n) => s.workflows.iter().find(|w| w.name.to_lowercase() == n.to_lowercase()),
+            _ => None,
+        }
+        .map(|w| (w.action.command(), s.workflow_job(w)))
     };
-    if delay > 0.0 && cmd != Command::ColorPicker {
-        let end = std::time::Instant::now() + Duration::from_secs_f32(delay);
+    match found {
+        Some((action, job)) => run_capture(core, action, &job),
+        None => {
+            let msg = "Fluxo de trabalho não encontrado.";
+            core.borrow_mut().status = msg.into();
+            notify(msg);
+        }
+    }
+}
+
+/// Mostra o seletor sem anotações; devolve a área (relativa a `vs`) e a imagem da tela.
+fn pick_region(core: &Rc<RefCell<Core>>, vs: capture::IRect) -> Option<(capture::IRect, Arc<image::RgbaImage>)> {
+    let shot = match capture::capture_rect(vs, false) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            core.borrow_mut().status = format!("Falha na captura: {e:#}");
+            notify(&core.borrow().status);
+            return None;
+        }
+    };
+    match overlay::run(shot.clone(), vs, capture::visible_windows(), capture::monitors(), overlay::Mode::Region, false) {
+        overlay::Outcome::Region(r) => Some((r, shot)),
+        _ => None,
+    }
+}
+
+/// OCR ou leitura de QR code de uma área da tela: copia o texto e mostra o resultado.
+fn run_text_tool(core: &Rc<RefCell<Core>>, vs: capture::IRect, qr: bool, job: &Job) {
+    let Some((r, shot)) = pick_region(core, vs) else { return };
+    let img = image::imageops::crop_imm(shot.as_ref(), r.x as u32, r.y as u32, r.w as u32, r.h as u32).to_image();
+    let result = if qr {
+        Ok(qr::read(&img).join("\n"))
+    } else {
+        let lang = core.borrow().settings.ocr_language.clone();
+        ocr::recognize(&img, &lang).map_err(|e| format!("Falha no OCR: {e:#}"))
+    };
+    let (what, none) = if qr { ("QR code", "Nenhum QR code encontrado na área.") } else { ("Texto (OCR)", "Nenhum texto reconhecido na área.") };
+    let msg = match result {
+        Ok(text) if !text.is_empty() => {
+            set_clipboard_text(&text);
+            core.borrow_mut().status = format!("{what} copiado para a área de transferência.");
+            textwindow::run(core.clone(), what, text);
+            return;
+        }
+        Ok(_) => none.to_string(),
+        Err(e) => e,
+    };
+    if job.after.notify {
+        notify(&msg);
+    }
+    core.borrow_mut().status = msg;
+}
+
+fn run_capture(core: &Rc<RefCell<Core>>, cmd: Command, job: &Job) {
+    let (cursor, annotate) = {
+        let c = core.borrow();
+        (c.settings.include_cursor, c.settings.region_annotate)
+    };
+    let mut open_editor = job.after.open_editor;
+    if job.delay > 0.0 && cmd != Command::ColorPicker {
+        let end = std::time::Instant::now() + Duration::from_secs_f32(job.delay);
         while std::time::Instant::now() < end {
             instance::pump_messages(20);
         }
@@ -148,6 +226,7 @@ fn run_capture(core: &Rc<RefCell<Core>>, cmd: Command) {
 
     let vs = capture::virtual_screen();
     let mut error = String::new();
+    let mut scroll_note = None;
     let mut grab = |r: capture::IRect| match capture::capture_rect(r, cursor) {
         Ok(i) => Some(i),
         Err(e) => {
@@ -194,7 +273,7 @@ fn run_capture(core: &Rc<RefCell<Core>>, cmd: Command) {
                     set_clipboard_text(&hex);
                     let mut c = core.borrow_mut();
                     c.status = format!("Cor {hex} (RGB {r}, {g}, {b}) copiada.");
-                    if c.settings.after.notify {
+                    if job.after.notify {
                         notify(&format!("Cor {hex} copiada\nRGB({r}, {g}, {b})"));
                     }
                     return;
@@ -203,15 +282,35 @@ fn run_capture(core: &Rc<RefCell<Core>>, cmd: Command) {
             }
         }
         Command::RecordVideo | Command::RecordGif => {
-            record::run_recording(core, cmd == Command::RecordGif, cursor);
+            record::run_recording(core, cmd == Command::RecordGif, cursor, job);
             return;
+        }
+        Command::Ocr | Command::ReadQr => {
+            run_text_tool(core, vs, cmd == Command::ReadQr, job);
+            return;
+        }
+        Command::CaptureScroll => {
+            let Some((r, _)) = pick_region(core, vs) else { return };
+            std::thread::sleep(Duration::from_millis(250)); // deixa o seletor sumir
+            match scroll::run(r.offset(vs.x, vs.y)) {
+                Ok(s) => {
+                    scroll_note = s.note;
+                    (Some(s.image), "Rolagem")
+                }
+                Err(e) => {
+                    let msg = format!("Captura com rolagem: {e:#}");
+                    notify(&msg);
+                    core.borrow_mut().status = msg;
+                    return;
+                }
+            }
         }
         _ => return,
     };
 
     let Some(mut img) = img else {
         let msg = if error.is_empty() { "Falha na captura.".to_string() } else { format!("Falha na captura: {error}") };
-        if core.borrow().settings.after.notify {
+        if job.after.notify {
             notify(&msg);
         }
         core.borrow_mut().status = msg;
@@ -227,5 +326,9 @@ fn run_capture(core: &Rc<RefCell<Core>>, cmd: Command) {
             }
         }
     }
-    core.borrow_mut().process_image(img, kind);
+    let mut c = core.borrow_mut();
+    c.process_image(img, kind, job);
+    if let Some(n) = scroll_note {
+        c.status.push_str(&format!(" (rolagem: {n})"));
+    }
 }

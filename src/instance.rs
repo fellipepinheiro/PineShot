@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 
 /// Traduz um argumento de linha de comando.
 pub fn parse_command(arg: &str) -> Option<Command> {
+    if let Some(name) = arg.strip_prefix("--workflow=") {
+        return Some(Command::WorkflowNamed(name.trim().to_string()));
+    }
     Some(match arg {
         "--region" => Command::CaptureRegion,
         "--fullscreen" => Command::CaptureFullscreen,
@@ -17,14 +20,19 @@ pub fn parse_command(arg: &str) -> Option<Command> {
         "--color" => Command::ColorPicker,
         "--record-video" => Command::RecordVideo,
         "--record-gif" => Command::RecordGif,
+        "--ocr" => Command::Ocr,
+        "--qr" => Command::ReadQr,
+        "--scroll" => Command::CaptureScroll,
+        "--shorten" => Command::ShortenClipboard,
         "--open" => Command::OpenMain,
         "--folder" => Command::OpenFolder,
         _ => return None,
     })
 }
 
-fn command_arg(c: &Command) -> &'static str {
+fn command_arg(c: &Command) -> String {
     match c {
+        Command::WorkflowNamed(name) => return format!("--workflow={name}"),
         Command::CaptureRegion => "--region",
         Command::CaptureFullscreen => "--fullscreen",
         Command::CaptureActiveWindow => "--window",
@@ -32,9 +40,14 @@ fn command_arg(c: &Command) -> &'static str {
         Command::ColorPicker => "--color",
         Command::RecordVideo => "--record-video",
         Command::RecordGif => "--record-gif",
+        Command::Ocr => "--ocr",
+        Command::ReadQr => "--qr",
+        Command::CaptureScroll => "--scroll",
+        Command::ShortenClipboard => "--shorten",
         Command::OpenFolder => "--folder",
         _ => "--open",
     }
+    .to_string()
 }
 
 // ───────────────────────── Windows ─────────────────────────
@@ -131,7 +144,7 @@ mod imp {
                 let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
                 let mut buf = String::new();
                 let _ = s.read_to_string(&mut buf);
-                for arg in buf.split_whitespace() {
+                for arg in buf.lines() {
                     if let Some(c) = parse_command(arg) {
                         queue.push_back(c);
                     }
@@ -153,7 +166,7 @@ mod imp {
     pub fn acquire(cmd: Option<&Command>) -> Option<Server> {
         let path = socket_path();
         if let Ok(mut s) = UnixStream::connect(&path) {
-            let arg = cmd.map(command_arg).unwrap_or("--open");
+            let arg = cmd.map(command_arg).unwrap_or_else(|| "--open".into());
             let _ = s.write_all(arg.as_bytes());
             return None;
         }
@@ -176,4 +189,4 @@ mod imp {
     }
 }
 
-pub use imp::{acquire, init_platform, pump_messages};
+pub use imp::{acquire, init_platform, pump_messages, Server};

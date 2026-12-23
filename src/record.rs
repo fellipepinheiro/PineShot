@@ -1,11 +1,13 @@
-//! Gravação de tela: MP4 (H.264 via Media Foundation do Windows) ou GIF animado.
+//! Gravação de tela: MP4 (H.264 + AAC via Media Foundation do Windows) ou GIF animado.
 
 use crate::{
     app::{notify, set_clipboard_text, Command, Core},
+    audio::AudioSource,
     branding::{self, MINT},
     capture::{self, IRect},
     history::HistoryItem,
     overlay,
+    workflow::Job,
 };
 use anyhow::{anyhow, Context, Result};
 use eframe::egui::{self, Color32, RichText};
@@ -29,14 +31,23 @@ struct Frame {
     t100: i64,
 }
 
+/// O que chega ao codificador.
+enum Msg {
+    Video(Frame),
+    #[cfg(windows)]
+    Audio(crate::audio::Chunk),
+}
+
 pub struct Stats {
     pub frames: u32,
     pub dropped: u32,
     pub seconds: f32,
+    /// Problema com o áudio que não impediu a gravação.
+    pub warning: Option<String>,
 }
 
 /// Seleciona a área, grava até o usuário parar e processa o arquivo.
-pub fn run_recording(core: &Rc<RefCell<Core>>, gif: bool, cursor: bool) {
+pub fn run_recording(core: &Rc<RefCell<Core>>, gif: bool, cursor: bool, job: &Job) {
     #[cfg(target_os = "linux")]
     if capture::is_wayland() {
         let msg = "A gravação de tela ainda não está disponível no Wayland (Fedora padrão). \
@@ -70,9 +81,10 @@ pub fn run_recording(core: &Rc<RefCell<Core>>, gif: bool, cursor: bool) {
     }
 
     let stop = Arc::new(AtomicBool::new(false));
+    let audio = if gif { AudioSource::None } else { job.audio };
     let worker = {
         let (stop, path) = (stop.clone(), path.clone());
-        std::thread::spawn(move || record(rect, gif, fps, cursor, &path, stop))
+        std::thread::spawn(move || record(rect, gif, fps, cursor, audio, &path, stop))
     };
 
     let border = Border::show(rect);
@@ -93,7 +105,10 @@ pub fn run_recording(core: &Rc<RefCell<Core>>, gif: bool, cursor: bool) {
         Ok(stats) => {
             let kind = if gif { "GIF" } else { "Vídeo MP4" };
             let id = c.history.add(HistoryItem {
-                kind: kind.into(),
+                kind: match &job.name {
+                    Some(n) => format!("{kind} · {n}"),
+                    None => kind.into(),
+                },
                 file_path: Some(path.clone()),
                 width: rect.w as u32,
                 height: rect.h as u32,
@@ -105,17 +120,20 @@ pub fn run_recording(core: &Rc<RefCell<Core>>, gif: bool, cursor: bool) {
                 stats.frames,
                 if stats.dropped > 0 { format!(" ({} descartados)", stats.dropped) } else { String::new() }
             );
-            if c.settings.after.copy_image {
+            if let Some(w) = &stats.warning {
+                msg.push_str(&format!(" — áudio: {w}"));
+            }
+            if job.after.copy_image {
                 set_clipboard_text(&path.display().to_string());
                 msg.push_str(" — caminho copiado");
             }
-            if c.settings.after.upload {
-                if let (Some(up), Ok(data)) = (c.settings.active_uploader(), std::fs::read(&path)) {
+            if job.after.upload {
+                if let (Some(up), Ok(data)) = (job.uploader.clone(), std::fs::read(&path)) {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("video").to_string();
-                    c.start_upload(up, name, data, Some(id));
+                    c.start_upload(up, job, name, data, Some(id));
                 }
             }
-            if c.settings.after.notify {
+            if job.after.notify {
                 notify(&format!("{msg}\n{}", path.display()));
             }
             c.status = msg;
@@ -129,26 +147,57 @@ pub fn run_recording(core: &Rc<RefCell<Core>>, gif: bool, cursor: bool) {
 }
 
 /// Laço de captura (esta thread) + codificação (outra thread).
-fn record(rect: IRect, gif: bool, fps: u32, cursor: bool, path: &Path, stop: Arc<AtomicBool>) -> Result<Stats> {
-    let (tx, rx) = sync_channel::<Frame>(90);
+fn record(rect: IRect, gif: bool, fps: u32, cursor: bool, audio: AudioSource, path: &Path, stop: Arc<AtomicBool>) -> Result<Stats> {
+    let (tx, rx) = sync_channel::<Msg>(90);
+    // Os dispositivos são abertos antes do codificador: o MP4 precisa saber se haverá faixa de áudio.
+    #[allow(unused_mut)]
+    let mut warning: Option<String> = None;
+    #[cfg(windows)]
+    let capture_audio = if audio == AudioSource::None {
+        None
+    } else {
+        match crate::audio::Capture::open(audio, stop.clone()) {
+            Ok(mut c) => {
+                warning = c.warning.take();
+                Some(c)
+            }
+            Err(e) => {
+                warning = Some(format!("gravado sem som ({e:#})"));
+                None
+            }
+        }
+    };
+    #[cfg(windows)]
+    let audio = if capture_audio.is_some() { audio } else { AudioSource::None };
     let (w, h) = (rect.w as u32, rect.h as u32);
     let enc_path = path.to_path_buf();
     let encoder = std::thread::spawn(move || {
         if gif {
             encode_gif(&enc_path, w, h, fps, rx)
         } else {
-            encode_mp4(&enc_path, w, h, fps, rx)
+            encode_mp4(&enc_path, w, h, fps, audio, rx)
         }
     });
 
     let start = Instant::now();
+    #[cfg(windows)]
+    let audio_thread = capture_audio.map(|c| {
+        let tx = tx.clone();
+        c.start(start, move |chunk| tx.send(Msg::Audio(chunk)).is_ok())
+    });
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let (mut frames, mut dropped) = (0u32, 0u32);
     let mut next = start;
     while !stop.load(Ordering::SeqCst) {
-        let bgra = capture::capture_bgra(rect, cursor)?;
+        let bgra = match capture::capture_bgra(rect, cursor) {
+            Ok(b) => b,
+            Err(e) => {
+                stop.store(true, Ordering::SeqCst); // encerra também o áudio
+                return Err(e);
+            }
+        };
         let t100 = (start.elapsed().as_nanos() / 100) as i64;
-        match tx.try_send(Frame { bgra, t100 }) {
+        match tx.try_send(Msg::Video(Frame { bgra, t100 })) {
             Ok(()) => frames += 1,
             Err(std::sync::mpsc::TrySendError::Full(_)) => dropped += 1,
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break, // o codificador falhou
@@ -162,12 +211,17 @@ fn record(rect: IRect, gif: bool, fps: u32, cursor: bool, path: &Path, stop: Arc
         }
     }
     let seconds = start.elapsed().as_secs_f32();
+    stop.store(true, Ordering::SeqCst); // também quando o laço acabou por falha do codificador
     drop(tx);
+    #[cfg(windows)]
+    if let Some(lost) = audio_thread.and_then(|t| t.join().ok().flatten()) {
+        warning = Some(lost);
+    }
     encoder.join().map_err(|_| anyhow!("o codificador travou"))??;
-    Ok(Stats { frames, dropped, seconds })
+    Ok(Stats { frames, dropped, seconds, warning })
 }
 
-fn encode_gif(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Result<()> {
+fn encode_gif(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Msg>) -> Result<()> {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::{Delay, Frame as GifFrame, RgbaImage};
     let file = std::io::BufWriter::new(std::fs::File::create(path).context("criar arquivo GIF")?);
@@ -178,7 +232,9 @@ fn encode_gif(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
         enc.encode_frame(GifFrame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(ms.max(20), 1)))?;
         Ok(())
     };
-    for f in rx {
+    #[allow(irrefutable_let_patterns)]
+    for m in rx {
+        let Msg::Video(f) = m else { continue };
         let mut px = f.bgra;
         for p in px.chunks_exact_mut(4) {
             p.swap(0, 2);
@@ -198,7 +254,7 @@ fn encode_gif(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
 
 /// Linux: envia os quadros ao `ffmpeg` (H.264 com libx264 ou, no Fedora, libopenh264).
 #[cfg(not(windows))]
-fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Result<()> {
+fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, audio: AudioSource, rx: Receiver<Msg>) -> Result<()> {
     use std::io::Write;
     use std::process::{Command as Proc, Stdio};
     let codecs = Proc::new("ffmpeg")
@@ -211,9 +267,29 @@ fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
         .find(|c| list.contains(c))
         .filter(|c| *c != "h264_vaapi")
         .unwrap_or("mpeg4");
-    let mut child = Proc::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra"])
-        .args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"])
+    let mut cmd = Proc::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    // Áudio pelo PulseAudio (o PipeWire do Fedora é compatível); as fontes abrem antes do vídeo.
+    let mut inputs = 0;
+    for (on, dev) in [(audio.system(), "@DEFAULT_MONITOR@"), (audio.mic(), "@DEFAULT_SOURCE@")] {
+        if on {
+            cmd.args(["-thread_queue_size", "1024", "-f", "pulse", "-i", dev]);
+            inputs += 1;
+        }
+    }
+    cmd.args(["-thread_queue_size", "64", "-f", "rawvideo", "-pix_fmt", "bgra"])
+        .args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"]);
+    if inputs > 0 {
+        let video = format!("{inputs}:v");
+        if inputs == 2 {
+            cmd.args(["-filter_complex", "[0:a][1:a]amix=inputs=2:duration=longest:normalize=0[a]", "-map", &video, "-map", "[a]"]);
+        } else {
+            cmd.args(["-map", &video, "-map", "0:a"]);
+        }
+        // O áudio ao vivo não termina sozinho: acaba junto com o vídeo.
+        cmd.args(["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-shortest"]);
+    }
+    let mut child = cmd
         .args(["-c:v", codec, "-pix_fmt", "yuv420p", "-b:v", &format!("{}", ((w as u64 * h as u64 * fps as u64) / 8).clamp(1_000_000, 40_000_000))])
         .args(["-movflags", "+faststart"])
         .arg(path)
@@ -225,7 +301,8 @@ fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
     // Taxa fixa: repete/omite quadros conforme o tempo real de captura.
     let step = 10_000_000 / fps as i64;
     let mut written: i64 = 0;
-    'frames: for f in rx {
+    'frames: for m in rx {
+        let Msg::Video(f) = m;
         let target = f.t100 / step + 1;
         while written < target {
             if stdin.write_all(&f.bgra).is_err() {
@@ -243,7 +320,7 @@ fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
 }
 
 #[cfg(windows)]
-fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Result<()> {
+fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, audio: AudioSource, rx: Receiver<Msg>) -> Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -277,25 +354,58 @@ fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
             inp.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             writer.SetInputMediaType(stream, &inp, None).context("formato de entrada")?;
+
+            let audio_stream = if audio == AudioSource::None {
+                None
+            } else {
+                use crate::audio::RATE;
+                let common = |sub: &windows::core::GUID, bytes_per_sec: u32| -> Result<IMFMediaType> {
+                    let t = MFCreateMediaType()?;
+                    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+                    t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+                    t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+                    t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_sec)?;
+                    Ok(t)
+                };
+                let s = writer.AddStream(&common(&MFAudioFormat_AAC, 20_000)?).context("codificador AAC")?;
+                let pcm = common(&MFAudioFormat_PCM, RATE * 4)?;
+                pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+                pcm.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+                writer.SetInputMediaType(s, &pcm, None).context("formato de áudio")?;
+                Some(s)
+            };
             writer.BeginWriting()?;
 
             let frame_len = (w * h * 4) as usize;
             let mut prev: Option<Frame> = None;
-            let write = |f: &Frame, dur: i64| -> Result<()> {
-                let buf = MFCreateMemoryBuffer(frame_len as u32)?;
+            let write_to = |stream: u32, data: &[u8], len: usize, t100: i64, dur: i64| -> Result<()> {
+                let buf = MFCreateMemoryBuffer(len as u32)?;
                 let mut p: *mut u8 = std::ptr::null_mut();
                 buf.Lock(&mut p, None, None)?;
-                std::ptr::copy_nonoverlapping(f.bgra.as_ptr(), p, frame_len.min(f.bgra.len()));
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p, len.min(data.len()));
                 buf.Unlock()?;
-                buf.SetCurrentLength(frame_len as u32)?;
+                buf.SetCurrentLength(len as u32)?;
                 let sample = MFCreateSample()?;
                 sample.AddBuffer(&buf)?;
-                sample.SetSampleTime(f.t100)?;
+                sample.SetSampleTime(t100)?;
                 sample.SetSampleDuration(dur.max(1))?;
                 writer.WriteSample(stream, &sample)?;
                 Ok(())
             };
-            for f in rx {
+            let write = |f: &Frame, dur: i64| write_to(stream, &f.bgra, frame_len, f.t100, dur);
+            for m in rx {
+                let f = match m {
+                    Msg::Video(f) => f,
+                    Msg::Audio(a) => {
+                        if let Some(s) = audio_stream {
+                            let t = |frames: u64| (frames * 10_000_000 / crate::audio::RATE as u64) as i64;
+                            write_to(s, &a.pcm, a.pcm.len(), t(a.start), t(a.frames as u64))?;
+                        }
+                        continue;
+                    }
+                };
                 if let Some(p) = prev.take() {
                     write(&p, f.t100 - p.t100)?;
                 }
@@ -317,30 +427,123 @@ fn encode_mp4(path: &Path, w: u32, h: u32, fps: u32, rx: Receiver<Frame>) -> Res
 mod tests {
     use super::*;
 
-    fn rec(gif: bool, ext: &str) -> (Stats, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("pineshot-test.{ext}"));
+    fn rec(gif: bool, ext: &str, audio: AudioSource) -> (Stats, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("pineshot-test-{audio:?}.{ext}"));
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(2));
             s2.store(true, Ordering::SeqCst);
         });
-        let stats = record(IRect::new(0, 0, 640, 360), gif, if gif { 10 } else { 30 }, true, &path, stop).unwrap();
+        let stats = record(IRect::new(0, 0, 640, 360), gif, if gif { 10 } else { 30 }, true, audio, &path, stop).unwrap();
         (stats, path)
     }
 
     #[test]
     fn mp4_records() {
-        let (stats, path) = rec(false, "mp4");
+        let (stats, path) = rec(false, "mp4", AudioSource::None);
         let bytes = std::fs::read(&path).unwrap();
         println!("mp4: {} quadros, {} descartados, {} bytes, {}", stats.frames, stats.dropped, bytes.len(), path.display());
         assert!(stats.frames > 30);
         assert_eq!(&bytes[4..8], b"ftyp");
     }
 
+    /// Som do sistema: o arquivo precisa ter uma faixa AAC com a mesma duração do vídeo.
+    #[test]
+    fn mp4_com_audio() {
+        let (stats, path) = rec(false, "mp4", AudioSource::System);
+        let bytes = std::fs::read(&path).unwrap();
+        let has = |tag: &[u8]| bytes.windows(4).any(|w| w == tag);
+        println!("mp4+áudio: {} quadros, aviso {:?}, {} bytes, {}", stats.frames, stats.warning, bytes.len(), path.display());
+        assert!(stats.frames > 30 && has(b"avc1"));
+        // Sem dispositivo de saída (servidor de CI), grava sem som e avisa.
+        assert!(has(b"mp4a") != stats.warning.is_some());
+    }
+
+    /// Decodifica a faixa de áudio do MP4 para PCM mono (canal esquerdo).
+    fn decode_audio(path: &Path) -> Vec<i16> {
+        use windows::{core::HSTRING, Win32::Media::MediaFoundation::*};
+        let mut out = Vec::new();
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+            let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).unwrap();
+            let s = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+            let t = MFCreateMediaType().unwrap();
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).unwrap();
+            t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).unwrap();
+            r.SetCurrentMediaType(s, None, &t).unwrap();
+            loop {
+                let (mut flags, mut sample) = (0u32, None);
+                r.ReadSample(s, 0, None, Some(&mut flags), None, Some(&mut sample)).unwrap();
+                if let Some(sample) = sample {
+                    let b = sample.ConvertToContiguousBuffer().unwrap();
+                    let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+                    b.Lock(&mut p, None, Some(&mut n)).unwrap();
+                    let v = std::slice::from_raw_parts(p as *const i16, n as usize / 2);
+                    out.extend(v.iter().step_by(2));
+                    b.Unlock().unwrap();
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Toca um tom de 15 kHz aos 0,8 s (distinguível de música tocando) e confere em que instante ele aparece no arquivo.
+    /// Manual (faz som): cargo test audio_sincronizado -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn audio_sincronizado() {
+        use windows::{core::PCWSTR, Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY}};
+        let rate = 48_000u32;
+        let pcm: Vec<u8> = (0..rate / 2)
+            .flat_map(|i| ((((i % 16) as f32 * 15_000.0 * std::f32::consts::TAU / rate as f32).sin() * 1500.0) as i16).to_le_bytes())
+            .collect();
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + pcm.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend((pcm.len() as u32).to_le_bytes());
+        wav.extend(pcm);
+        let wav: &'static [u8] = Vec::leak(wav);
+        std::thread::spawn(move || unsafe {
+            std::thread::sleep(Duration::from_millis(800));
+            let _ = PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC);
+        });
+        let (stats, path) = rec(false, "mp4", AudioSource::System);
+        let a = decode_audio(&path);
+        let peak = a.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        // Energia em 15 kHz (Goertzel) em janelas de 10 ms.
+        let k = 2.0 * (15_000.0 * std::f32::consts::TAU / rate as f32).cos();
+        let e: Vec<f32> = a
+            .chunks_exact(480)
+            .map(|w| {
+                let (mut s1, mut s2) = (0f32, 0f32);
+                for x in w {
+                    let s0 = *x as f32 + k * s1 - s2;
+                    s2 = s1;
+                    s1 = s0;
+                }
+                (s1 * s1 + s2 * s2 - k * s1 * s2).max(0.0).sqrt()
+            })
+            .collect();
+        let top = e.iter().cloned().fold(0.0, f32::max);
+        let first = e.iter().position(|v| *v > top / 2.0).unwrap_or(0) as f32 / 100.0;
+        let len = e.iter().filter(|v| **v > top / 2.0).count() as f32 / 100.0;
+        println!("tom: {len:.2}s");
+        println!("duração vídeo {:.2}s, áudio {:.2}s; pico {peak}; som em {first:.3}s; aviso {:?}", stats.seconds, a.len() as f32 / rate as f32, stats.warning);
+        assert!((a.len() as f32 / rate as f32 - stats.seconds).abs() < 0.25);
+        assert!((0.7..1.4).contains(&first) && (0.4..0.6).contains(&len));
+    }
+
     #[test]
     fn gif_records() {
-        let (stats, path) = rec(true, "gif");
+        let (stats, path) = rec(true, "gif", AudioSource::None);
         let dec = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).unwrap();
         use image::AnimationDecoder;
         let n = dec.into_frames().count();
@@ -354,23 +557,23 @@ mod tests {
 /// Quatro janelas finas vermelhas em volta da área: sempre no topo, sem cliques
 /// e excluídas da captura (não aparecem na gravação).
 #[cfg(windows)]
-struct Border {
+pub struct Border {
     hwnds: Vec<windows_sys::Win32::Foundation::HWND>,
 }
 
 /// Linux: sem moldura (o servidor gráfico não oferece janelas excluídas da captura).
 #[cfg(not(windows))]
-struct Border;
+pub struct Border;
 #[cfg(not(windows))]
 impl Border {
-    fn show(_r: IRect) -> Self {
+    pub fn show(_r: IRect) -> Self {
         Border
     }
 }
 
 #[cfg(windows)]
 impl Border {
-    fn show(r: IRect) -> Self {
+    pub fn show(r: IRect) -> Self {
         use windows_sys::Win32::{
             Graphics::Gdi::CreateSolidBrush,
             System::LibraryLoader::GetModuleHandleW,
@@ -538,8 +741,14 @@ impl eframe::App for BarApp {
         let toggle = {
             let mut c = self.core.borrow_mut();
             c.poll();
-            let hit = c.queue.iter().any(|q| matches!(q, Command::RecordVideo | Command::RecordGif));
-            c.queue.retain(|q| !matches!(q, Command::RecordVideo | Command::RecordGif | Command::OpenMain));
+            let c = &mut *c;
+            let recs = |q: &Command| match q {
+                Command::RecordVideo | Command::RecordGif => true,
+                Command::Workflow(id) => c.settings.workflow(*id).is_some_and(|w| w.action.is_recording()),
+                _ => false,
+            };
+            let hit = c.queue.iter().any(recs);
+            c.queue.retain(|q| !recs(q) && *q != Command::OpenMain);
             hit
         };
         if toggle {

@@ -2,9 +2,10 @@
 
 use crate::{
     branding,
-    config::{self, Settings},
+    config::{self, AfterCapture, Settings},
     history::{History, HistoryItem},
-    upload::{CustomUploader, UploadResult},
+    upload::{self, CustomUploader, UploadResult},
+    workflow::Job,
 };
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use image::RgbaImage;
@@ -18,7 +19,7 @@ use std::{
 };
 #[cfg(windows)]
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu},
     TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
@@ -38,6 +39,15 @@ pub enum Command {
     ColorPicker,
     RecordVideo,
     RecordGif,
+    CaptureScroll,
+    Ocr,
+    ReadQr,
+    /// Encurta o link que está na área de transferência.
+    ShortenClipboard,
+    /// Executa um fluxo de trabalho pelo id.
+    Workflow(u64),
+    /// Idem, pelo nome (linha de comando).
+    WorkflowNamed(String),
     OpenMain,
     OpenFolder,
     UploadFile(Option<PathBuf>),
@@ -56,13 +66,23 @@ impl Command {
                 | Command::ColorPicker
                 | Command::RecordVideo
                 | Command::RecordGif
+                | Command::CaptureScroll
+                | Command::Ocr
+                | Command::ReadQr
         )
     }
 }
 
-pub struct UploadDone {
-    pub history_id: Option<u64>,
-    pub result: Result<UploadResult, String>,
+/// Resultado de uma tarefa de rede em segundo plano.
+enum TaskDone {
+    Upload {
+        history_id: Option<u64>,
+        after: AfterCapture,
+        result: Result<UploadResult, String>,
+        /// O envio deu certo, mas o encurtador falhou.
+        shorten_error: Option<String>,
+    },
+    Shorten(Result<String, String>),
 }
 
 pub struct Core {
@@ -75,16 +95,18 @@ pub struct Core {
     hotkeys: Option<GlobalHotKeyManager>,
     registered: Vec<(HotKey, Command)>,
     #[cfg(windows)]
-    _tray: Option<TrayIcon>,
+    tray: Option<TrayIcon>,
     #[cfg(windows)]
     menu_map: HashMap<MenuId, Command>,
-    upload_tx: Sender<UploadDone>,
-    upload_rx: Receiver<UploadDone>,
+    task_tx: Sender<TaskDone>,
+    task_rx: Receiver<TaskDone>,
+    /// Recebe comandos de outras execuções (`PineShot --region`), mesmo com janelas abertas.
+    server: crate::instance::Server,
 }
 
 impl Core {
-    pub fn new() -> Self {
-        let (upload_tx, upload_rx) = channel();
+    pub fn new(server: crate::instance::Server) -> Self {
+        let (task_tx, task_rx) = channel();
         let mut core = Self {
             settings: Settings::load(),
             history: History::load(),
@@ -95,11 +117,12 @@ impl Core {
             hotkeys: if hotkeys_supported() { GlobalHotKeyManager::new().ok() } else { None },
             registered: Vec::new(),
             #[cfg(windows)]
-            _tray: None,
+            tray: None,
             #[cfg(windows)]
             menu_map: HashMap::new(),
-            upload_tx,
-            upload_rx,
+            task_tx,
+            task_rx,
+            server,
         };
         #[cfg(windows)]
         core.build_tray();
@@ -107,42 +130,59 @@ impl Core {
         core
     }
 
+    /// Monta o menu da bandeja e o mapa de comandos.
+    #[cfg(windows)]
+    fn build_menu(&mut self) -> Menu {
+        self.menu_map.clear();
+        let map = &mut self.menu_map;
+        let mut item = |label: &str, cmd: Command| {
+            let item = MenuItem::new(label.replace('&', "&&"), true, None);
+            map.insert(item.id().clone(), cmd);
+            item
+        };
+        let menu = Menu::new();
+        let sep = || PredefinedMenuItem::separator();
+        let groups = [
+            vec![
+                ("Capturar região", Command::CaptureRegion),
+                ("Capturar tela inteira", Command::CaptureFullscreen),
+                ("Capturar janela ativa", Command::CaptureActiveWindow),
+                ("Capturar monitor atual", Command::CaptureMonitor),
+                ("Captura com rolagem", Command::CaptureScroll),
+                ("Gravar vídeo (MP4)", Command::RecordVideo),
+                ("Gravar GIF", Command::RecordGif),
+            ],
+            vec![
+                ("Copiar texto da tela (OCR)", Command::Ocr),
+                ("Ler QR code", Command::ReadQr),
+                ("Seletor de cor", Command::ColorPicker),
+                ("Encurtar link copiado", Command::ShortenClipboard),
+                ("Abrir imagem no editor…", Command::EditImage(None)),
+                ("Enviar arquivo…", Command::UploadFile(None)),
+            ],
+            vec![("Abrir pasta de capturas", Command::OpenFolder), ("Abrir PineShot", Command::OpenMain)],
+        ];
+        if !self.settings.workflows.is_empty() {
+            let sub = Submenu::new("Fluxos de trabalho", true);
+            for w in &self.settings.workflows {
+                let _ = sub.append(&item(&w.name, Command::Workflow(w.id)));
+            }
+            let _ = menu.append(&sub);
+            let _ = menu.append(&sep());
+        }
+        for g in groups {
+            for (label, cmd) in g {
+                let _ = menu.append(&item(label, cmd));
+            }
+            let _ = menu.append(&sep());
+        }
+        let _ = menu.append(&item("Sair", Command::Exit));
+        menu
+    }
+
     #[cfg(windows)]
     fn build_tray(&mut self) {
-        let menu = Menu::new();
-        let mut add = |label: &str, cmd: Command| {
-            let item = MenuItem::new(label, true, None);
-            self.menu_map.insert(item.id().clone(), cmd);
-            let _ = menu.append(&item);
-        };
-        add("Capturar região", Command::CaptureRegion);
-        add("Capturar tela inteira", Command::CaptureFullscreen);
-        add("Capturar janela ativa", Command::CaptureActiveWindow);
-        add("Capturar monitor atual", Command::CaptureMonitor);
-        add("Gravar vídeo (MP4)", Command::RecordVideo);
-        add("Gravar GIF", Command::RecordGif);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let mut add = |label: &str, cmd: Command| {
-            let item = MenuItem::new(label, true, None);
-            self.menu_map.insert(item.id().clone(), cmd);
-            let _ = menu.append(&item);
-        };
-        add("Seletor de cor", Command::ColorPicker);
-        add("Abrir imagem no editor…", Command::EditImage(None));
-        add("Enviar arquivo…", Command::UploadFile(None));
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let mut add = |label: &str, cmd: Command| {
-            let item = MenuItem::new(label, true, None);
-            self.menu_map.insert(item.id().clone(), cmd);
-            let _ = menu.append(&item);
-        };
-        add("Abrir pasta de capturas", Command::OpenFolder);
-        add("Abrir PineShot", Command::OpenMain);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let item = MenuItem::new("Sair", true, None);
-        self.menu_map.insert(item.id().clone(), Command::Exit);
-        let _ = menu.append(&item);
-
+        let menu = self.build_menu();
         let icon = tray_icon::Icon::from_rgba(crate::logo::logo_rgba(32), 32, 32).ok();
         let mut builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -150,7 +190,18 @@ impl Core {
         if let Some(icon) = icon {
             builder = builder.with_icon(icon);
         }
-        self._tray = builder.build().ok();
+        self.tray = builder.build().ok();
+    }
+
+    /// Atualiza o menu da bandeja depois de mudar os fluxos de trabalho.
+    pub fn refresh_tray(&mut self) {
+        #[cfg(windows)]
+        {
+            let menu = self.build_menu();
+            if let Some(t) = &self.tray {
+                t.set_menu(Some(Box::new(menu)));
+            }
+        }
     }
 
     /// (Re)registra os atalhos globais conforme as configurações.
@@ -160,7 +211,7 @@ impl Core {
             let msg = if hotkeys_supported() {
                 "gerenciador de atalhos indisponível"
             } else {
-                "no Linux, crie atalhos em Configurações › Teclado › Atalhos personalizados com o comando \"PineShot --region\" (ou --fullscreen, --window, --monitor, --color, --record-video, --record-gif)"
+                "no Linux, crie atalhos em Configurações › Teclado › Atalhos personalizados com o comando \"PineShot --region\" (ou --fullscreen, --window, --monitor, --color, --record-video, --record-gif, --ocr, --qr, --scroll, --shorten ou --workflow=Nome)"
             };
             self.hotkey_status.push(("Atalhos".into(), Err(msg.into())));
             return;
@@ -177,8 +228,13 @@ impl Core {
             ("Seletor de cor", h.color_picker.clone(), Command::ColorPicker),
             ("Gravar vídeo (MP4)", h.record_video.clone(), Command::RecordVideo),
             ("Gravar GIF", h.record_gif.clone(), Command::RecordGif),
+            ("Captura com rolagem", h.scroll.clone(), Command::CaptureScroll),
+            ("Copiar texto (OCR)", h.ocr.clone(), Command::Ocr),
+            ("Ler QR code", h.qr.clone(), Command::ReadQr),
+            ("Encurtar link copiado", h.shorten.clone(), Command::ShortenClipboard),
         ];
-        for (label, text, cmd) in wanted {
+        let flows = self.settings.workflows.iter().map(|w| (w.name.as_str(), w.hotkey.clone(), Command::Workflow(w.id)));
+        for (label, text, cmd) in wanted.into_iter().chain(flows) {
             let text = text.trim().to_string();
             if text.is_empty() {
                 continue;
@@ -199,6 +255,7 @@ impl Core {
 
     /// Coleta eventos da bandeja, dos atalhos e dos uploads em segundo plano.
     pub fn poll(&mut self) {
+        self.server.poll(&mut self.queue);
         #[cfg(windows)]
         {
             while let Ok(ev) = MenuEvent::receiver().try_recv() {
@@ -219,32 +276,46 @@ impl Core {
                 }
             }
         }
-        while let Ok(done) = self.upload_rx.try_recv() {
+        while let Ok(done) = self.task_rx.try_recv() {
             self.uploads_in_flight = self.uploads_in_flight.saturating_sub(1);
-            self.finish_upload(done);
+            match done {
+                TaskDone::Upload { history_id, after, result, shorten_error } => {
+                    self.finish_upload(history_id, after, result, shorten_error)
+                }
+                TaskDone::Shorten(Ok(url)) => {
+                    set_clipboard_text(&url);
+                    self.status = format!("Link encurtado e copiado: {url}");
+                    if self.settings.after.notify {
+                        notify(&self.status);
+                    }
+                }
+                TaskDone::Shorten(Err(e)) => {
+                    self.status = format!("Não foi possível encurtar o link: {e}");
+                    notify(&self.status);
+                }
+            }
         }
     }
 
-    fn finish_upload(&mut self, done: UploadDone) {
-        match done.result {
+    fn finish_upload(&mut self, history_id: Option<u64>, after: AfterCapture, result: Result<UploadResult, String>, shorten_error: Option<String>) {
+        match result {
             Ok(res) => {
-                if let Some(id) = done.history_id {
+                let link = res.short_url.as_ref().unwrap_or(&res.url).clone();
+                if let Some(id) = history_id {
                     if let Some(item) = self.history.get_mut(id) {
                         item.url = Some(res.url.clone());
+                        item.short_url = res.short_url.clone();
                         item.deletion_url = res.deletion_url.clone();
                     }
                     self.history.save();
                 }
-                if self.settings.after.copy_url {
-                    set_clipboard_text(&res.url);
+                if after.copy_url {
+                    set_clipboard_text(&link);
                 }
-                self.status = format!("Upload concluído: {}", res.url);
-                if self.settings.after.notify {
-                    notify(&format!(
-                        "Upload concluído{}\n{}",
-                        if self.settings.after.copy_url { " (link copiado)" } else { "" },
-                        res.url
-                    ));
+                let warn = shorten_error.map(|e| format!(" (link não encurtado: {e})")).unwrap_or_default();
+                self.status = format!("Upload concluído: {link}{warn}");
+                if after.notify {
+                    notify(&format!("Upload concluído{}{warn}\n{link}", if after.copy_url { " (link copiado)" } else { "" }));
                 }
             }
             Err(e) => {
@@ -254,20 +325,55 @@ impl Core {
         }
     }
 
-    /// Envia bytes em segundo plano com o destino ativo.
-    pub fn start_upload(&mut self, uploader: CustomUploader, file_name: String, data: Vec<u8>, history_id: Option<u64>) {
-        let tx = self.upload_tx.clone();
+    /// Envia bytes em segundo plano e, se pedido, encurta o link recebido.
+    pub fn start_upload(&mut self, uploader: CustomUploader, job: &Job, file_name: String, data: Vec<u8>, history_id: Option<u64>) {
+        let tx = self.task_tx.clone();
+        let after = job.after.clone();
+        let shortener = if after.shorten_url { job.shortener.clone() } else { None };
         self.uploads_in_flight += 1;
         self.status = format!("Enviando {file_name} para {}…", uploader.name);
         std::thread::spawn(move || {
-            let result = uploader.upload(&file_name, &data).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UploadDone { history_id, result });
+            let mut result = uploader.upload(&file_name, &data).map_err(|e| format!("{e:#}"));
+            let mut shorten_error = None;
+            if let (Ok(res), Some(s)) = (&mut result, shortener) {
+                match s.shorten(&res.url) {
+                    Ok(u) => res.short_url = Some(u),
+                    Err(e) => shorten_error = Some(format!("{e:#}")),
+                }
+            }
+            let _ = tx.send(TaskDone::Upload { history_id, after, result, shorten_error });
         });
     }
 
+    /// Encurta um link em segundo plano e copia o resultado.
+    pub fn shorten(&mut self, url: &str) {
+        let url = url.trim().to_string();
+        if !upload::is_web_url(&url) {
+            self.status = "Copie um link http(s) antes de usar o encurtador.".into();
+            notify(&self.status);
+            return;
+        }
+        let Some(s) = self.settings.active_shortener() else {
+            self.status = "Configure um encurtador em Configurações › Encurtador.".into();
+            notify(&self.status);
+            return;
+        };
+        let tx = self.task_tx.clone();
+        self.uploads_in_flight += 1;
+        self.status = format!("Encurtando o link com {}…", s.name);
+        std::thread::spawn(move || {
+            let _ = tx.send(TaskDone::Shorten(s.shorten(&url).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    pub fn shorten_clipboard(&mut self) {
+        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+        self.shorten(&text);
+    }
+
     /// Tarefas pós-captura: salvar, copiar, registrar no histórico e enviar.
-    pub fn process_image(&mut self, img: RgbaImage, kind: &str) {
-        let after = self.settings.after.clone();
+    pub fn process_image(&mut self, img: RgbaImage, kind: &str, job: &Job) {
+        let after = &job.after;
         let mut saved: Option<PathBuf> = None;
         let mut msgs: Vec<String> = Vec::new();
 
@@ -289,7 +395,10 @@ impl Core {
         }
 
         let id = self.history.add(HistoryItem {
-            kind: kind.to_string(),
+            kind: match &job.name {
+                Some(n) => format!("{kind} · {n}"),
+                None => kind.to_string(),
+            },
             file_path: saved.clone(),
             width: img.width(),
             height: img.height(),
@@ -297,7 +406,7 @@ impl Core {
         });
 
         if after.upload {
-            match self.settings.active_uploader() {
+            match job.uploader.clone() {
                 Some(up) => {
                     let (name, data) = match &saved {
                         Some(p) => (
@@ -307,7 +416,7 @@ impl Core {
                         None => (format!("{}.png", config::render_pattern(&self.settings.filename_pattern)), config::encode_png(&img).ok()),
                     };
                     if let Some(data) = data {
-                        self.start_upload(up, name, data, Some(id));
+                        self.start_upload(up, job, name, data, Some(id));
                         msgs.push("enviando…".into());
                     }
                 }
@@ -323,7 +432,8 @@ impl Core {
     }
 
     pub fn upload_file(&mut self, path: PathBuf) {
-        let Some(up) = self.settings.active_uploader() else {
+        let job = self.settings.default_job();
+        let Some(up) = job.uploader.clone() else {
             self.status = "Configure um destino de upload em Configurações › Upload.".into();
             notify(&self.status);
             return;
@@ -332,27 +442,38 @@ impl Core {
             Ok(data) => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("arquivo").to_string();
                 let id = self.history.add(HistoryItem { kind: "Arquivo".into(), file_path: Some(path), ..Default::default() });
-                self.start_upload(up, name, data, Some(id));
+                self.start_upload(up, &job, name, data, Some(id));
             }
             Err(e) => self.status = format!("Não foi possível ler o arquivo: {e}"),
         }
     }
 }
 
-pub fn set_clipboard_image(img: &RgbaImage) -> Result<(), String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    cb.set_image(arboard::ImageData {
-        width: img.width() as usize,
-        height: img.height() as usize,
-        bytes: std::borrow::Cow::Borrowed(img.as_raw()),
+/// No Linux o conteúdo some quando o objeto da área de transferência é destruído;
+/// por isso ele fica vivo enquanto o PineShot estiver aberto.
+fn with_clipboard(f: impl FnOnce(&mut arboard::Clipboard) -> Result<(), arboard::Error>) -> Result<(), String> {
+    thread_local! { static CB: std::cell::RefCell<Option<arboard::Clipboard>> = const { std::cell::RefCell::new(None) }; }
+    CB.with(|cb| {
+        let mut cb = cb.borrow_mut();
+        if cb.is_none() {
+            *cb = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+        }
+        f(cb.as_mut().unwrap()).map_err(|e| e.to_string())
     })
-    .map_err(|e| e.to_string())
+}
+
+pub fn set_clipboard_image(img: &RgbaImage) -> Result<(), String> {
+    with_clipboard(|cb| {
+        cb.set_image(arboard::ImageData {
+            width: img.width() as usize,
+            height: img.height() as usize,
+            bytes: std::borrow::Cow::Borrowed(img.as_raw()),
+        })
+    })
 }
 
 pub fn set_clipboard_text(text: &str) {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let _ = cb.set_text(text.to_string());
-    }
+    let _ = with_clipboard(|cb| cb.set_text(text.to_string()));
 }
 
 /// Notificação do Windows (em thread separada para não travar a interface).

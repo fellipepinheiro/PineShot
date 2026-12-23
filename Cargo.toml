@@ -1,6 +1,6 @@
 [package]
 name = "pineshot"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Pinheiro Soluções"]
 description = "PineShot — captura de tela, editor de anotações e upload. Um produto Pinheiro Soluções."
@@ -25,6 +25,7 @@ dirs = "5"
 open = "5"
 notify-rust = "4"
 anyhow = "1"
+rqrr = { version = "0.9", default-features = false }
 
 # ── Windows ──
 [target.'cfg(windows)'.dependencies]
@@ -33,7 +34,23 @@ rfd = "0.15"
 ureq = { version = "2.10", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
 winreg = "0.52"
-windows = { version = "0.58", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
+windows = { version = "0.58", features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Performance",
+    "Win32_Security",
+    # OCR nativo do Windows 10/11
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Security_Cryptography",
+    "Globalization",
+    "Foundation",
+    "Foundation_Collections",
+] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
@@ -46,14 +63,18 @@ features = [
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
 ]
 
 # ── Linux (sem bibliotecas C de desenvolvimento: tudo em Rust ou carregado em tempo de execução) ──
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
-x11rb = { version = "0.13", features = ["randr"] }
+x11rb = { version = "0.13", features = ["randr", "xtest"] }
 zbus = "4"
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false }
 
 [build-dependencies]
 tiny-skia = "0.11"

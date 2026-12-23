@@ -3,7 +3,7 @@
 ; Pré-requisito: cargo build --release (com CARGO_TARGET_DIR=%LOCALAPPDATA%\PineShot-build)
 
 #define AppName "PineShot"
-#define AppVersion "0.1.0"
+#define AppVersion "0.2.0"
 #define AppPublisher "Pinheiro Soluções"
 #define BuildDir GetEnv("LOCALAPPDATA") + "\PineShot-build\release"
 
